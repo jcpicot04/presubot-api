@@ -6,6 +6,7 @@ directa de documentos, tarifas y perfil.
 """
 from __future__ import annotations
 
+import base64
 import shutil
 import time
 import uuid
@@ -546,6 +547,73 @@ async def upload_logo(uid: str = Form(...), file: UploadFile = File(...)):
     path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
     with path.open("wb") as fh:
         shutil.copyfileobj(file.file, fh)
+    u = store.get_user(u_id)
+    u.setdefault("negocio", {})["logo"] = str(path)
+    store.save_user(u)
+    return _state_payload(u)
+
+
+class Base64AudioPayload(BaseModel):
+    uid: str
+    audio_base64: str
+    ext: str = ".m4a"
+
+
+@router.post("/dictate-audio")
+async def dictate_audio_b64(payload: Base64AudioPayload):
+    u_id = _muid(payload.uid)
+    u = store.get_user(u_id)
+    if u.get("state") == "NEW":
+        u.setdefault("negocio", {}).setdefault("nombre", "Mi negocio de pintura")
+        u["state"] = "IDLE"
+        u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
+        u.setdefault("iva_defecto", 21.0)
+        store.save_user(u)
+
+    d = FILES / u_id
+    d.mkdir(parents=True, exist_ok=True)
+    ext = payload.ext if payload.ext.startswith(".") else f".{payload.ext}"
+    ext = ext.lower()[:6] or ".m4a"
+    path = d / f"in_{uuid.uuid4().hex[:8]}{ext}"
+    try:
+        raw = base64.b64decode(payload.audio_base64)
+    except Exception:
+        raise HTTPException(400, "Audio base64 inválido")
+    path.write_bytes(raw)
+
+    raw_msgs = await run_in_threadpool(engine.handle, u_id, {"type": "audio", "path": str(path)})
+    u_after = store.get_user(u_id)
+    formatted = _format_messages(u_id, raw_msgs)
+    transcript = None
+    for m in formatted:
+        if m.get("type") == "text" and m.get("text", "").startswith("🎙️ He entendido: «"):
+            t = m["text"]
+            transcript = t[len("🎙️ He entendido: «"):-1] if t.endswith("»") else t
+    return {
+        "transcript": transcript,
+        "messages": formatted,
+        "state": _state_payload(u_after),
+    }
+
+
+class Base64LogoPayload(BaseModel):
+    uid: str
+    image_base64: str
+    ext: str = ".png"
+
+
+@router.post("/logo-b64")
+def upload_logo_b64(payload: Base64LogoPayload):
+    u_id = _muid(payload.uid)
+    d = FILES / u_id
+    d.mkdir(parents=True, exist_ok=True)
+    ext = payload.ext if payload.ext.startswith(".") else f".{payload.ext}"
+    ext = ext.lower()[:6] or ".png"
+    path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
+    try:
+        path.write_bytes(base64.b64decode(payload.image_base64))
+    except Exception:
+        raise HTTPException(400, "Imagen base64 inválida")
     u = store.get_user(u_id)
     u.setdefault("negocio", {})["logo"] = str(path)
     store.save_user(u)
