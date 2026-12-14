@@ -1,0 +1,552 @@
+﻿"""Motor de conversación, independiente del canal (simulador web o WhatsApp Cloud API).
+
+Entrada:  {"type": "text"|"audio"|"image"|"button", "text"?, "path"?, "id"?}
+Salida:   lista de {"type": "text", "text"} | {"type": "buttons", "text", "buttons": [{"id","title"}]}
+          | {"type": "document", "path", "filename", "caption"}
+"""
+import re
+import time
+from datetime import date
+
+from . import callejero, config, docs_gen, lugares, nlu, store
+
+YES = {"si", "sí", "vale", "ok", "okey", "correcto", "perfecto", "dale", "venga", "adelante", "genera", "generalo",
+       "esta bien", "todo bien", "de acuerdo", "eso es", "asi", "asi esta bien", "bien", "confirmo", "hecho", "va"}
+CANCEL = {"cancelar", "cancela", "anular", "anula", "olvidalo", "dejalo", "nada"}
+SKIP = {"skip", "saltar", "no tiene", "no se", "no lo se", "paso", "sin"}
+GREET = {"hola", "buenas", "menu", "ayuda", "help", "buenos dias", "buenas tardes", "que puedes hacer"}
+# valenciano y demás idiomas (idiomas/*.json)
+YES |= nlu.answers("si")
+CANCEL |= nlu.answers("cancelar")
+SKIP |= nlu.answers("saltar")
+GREET |= nlu.answers("saludo")
+
+
+def T(text):
+    return {"type": "text", "text": text}
+
+
+def B(text, buttons):
+    return {"type": "buttons", "text": text, "buttons": [{"id": i, "title": t} for i, t in buttons]}
+
+
+def D(path, caption=""):
+    return {"type": "document", "path": str(path), "filename": path.name, "caption": caption}
+
+
+def _raw(s: str) -> str:
+    return re.sub(r"[¡!¿?.,]", "", nlu.fold(s or "")).strip()
+
+
+def _f(s: str) -> str:
+    """Forma canónica para reconocer órdenes en cualquier idioma ('els meus pressupostos' -> 'mis presupuestos')."""
+    return re.sub(r"[¡!¿?.,]", "", nlu.normalize(s or "")).strip()
+
+
+MENU = [("new", "📝 Presupuesto"), ("docs", "📂 Mis documentos"), ("prices", "💶 Mis precios")]
+EJEMPLO = ("«Presupuesto para Carmen López, calle Mayor 5. Pintar el salón de 40 metros, dos habitaciones de 12, "
+           "los techos 50 metros y lacar 3 puertas.»")
+
+
+# ---------------------------------------------------------------- entrada principal
+
+
+def handle(uid: str, msg: dict) -> list[dict]:
+    u = store.get_user(uid)
+    out: list[dict] = []
+    if msg["type"] == "audio":
+        try:
+            from . import stt
+            text, lang = stt.transcribe_full(msg["path"], lugares=u.get("lugares"), prefer=_usual_lang(u))
+            hist = u.setdefault("idiomas_voz", {})  # en qué idioma suele dictar (desempata audios dudosos)
+            hist[lang] = hist.get(lang, 0) + 1
+        except Exception as e:
+            print("[engine] error transcribiendo:", e)
+            return [T("😕 No he podido escuchar bien el audio. ¿Me lo repites o me lo escribes?")]
+        if not text:
+            return [T("😕 El audio me ha llegado vacío. ¿Lo repites?")]
+        out.append(T(f"🎙️ He entendido: «{text}»"))
+        msg = {"type": "text", "text": text}
+    try:
+        out += _dispatch(u, msg)
+    finally:
+        store.save_user(u)
+    return out
+
+
+def _dispatch(u: dict, msg: dict) -> list[dict]:
+    st = u["state"]
+    if msg["type"] == "image":
+        u.setdefault("negocio", {})["logo"] = msg["path"]
+        if st == "ONB_LOGO":
+            return _finish_onboarding(u, "✅ Logo guardado. Saldrá en todos tus documentos.")
+        return [T("✅ He guardado la imagen como tu logo. Saldrá en los próximos documentos.")]
+
+    text = msg.get("text") or msg.get("title") or ""
+    bid = msg.get("id") if msg["type"] == "button" else None
+    f = _f(text)
+
+    if st == "NEW":
+        u["state"] = "ONB_NAME"
+        return [T("¡Hola! 👋 Soy *PresuBot*. Te hago presupuestos y facturas con solo mandarme un audio, "
+                  "como si se lo contaras a un compañero."),
+                B("Primero, tus datos para los documentos (solo una vez).\n\n¿Cómo se llama tu negocio, o tu nombre completo?",
+                  [("demo_data", "Usar datos de ejemplo")])]
+    if st.startswith("ONB_"):
+        return _onboarding(u, st, text, bid, f)
+
+    if bid in ("cancel",) or f in CANCEL or _raw(text) in CANCEL:
+        u.pop("draft", None)
+        u["state"] = "IDLE"
+        return [B("Vale, lo dejo. ¿Qué hacemos?", MENU)]
+
+    if st == "ASK":
+        return _answer(u, text, bid, f)
+    if st == "DRAFT":
+        if bid == "confirm" or f in YES or _raw(text) in YES:
+            return _generate(u)
+        if bid == "edit":
+            return [T("Dime qué cambio, por audio o escrito. Por ejemplo:\n• «el salón son 35 metros»\n"
+                      "• «quita las puertas»\n• «las puertas a 70 euros»\n• «IVA 10»")]
+        d = nlu.interpret(text, _tarifas(u), draft=u["draft"])
+        return _set_draft(u, d, u["draft"]["tipo"], keep=u["draft"])
+    return _idle(u, text, bid, f)
+
+
+# ---------------------------------------------------------------- alta
+
+_NIF = re.compile(r"^(\d{8}[A-Z]|[XYZ]\d{7}[A-Z]|[ABCDEFGHJNPQRSUVW]\d{7}[0-9A-J])$")
+
+
+def _onboarding(u, st, text, bid, f):
+    neg = u.setdefault("negocio", {})
+    if st == "ONB_NAME":
+        if bid == "demo_data":
+            neg.update(nombre="Pinturas y Decoración Paco", nif="12345678Z", direccion="C/ Real 10, 46800 Xàtiva (València)",
+                       telefono="600 000 000", email="pinturaspaco@ejemplo.es", iban="ES00 0000 0000 0000 0000 0000")
+            _learn_home(u)
+            u["state"] = "ONB_LOGO"
+            return [B("He puesto datos de ejemplo. Mándame una foto de tu logo 📷 (o pulsa «Sin logo»).", [("nologo", "Sin logo")])]
+        neg["nombre"] = text.strip()
+        u["state"] = "ONB_NIF"
+        return [T(f"Encantado, {neg['nombre']}. ¿Cuál es tu NIF o DNI?")]
+    if st == "ONB_NIF":
+        nif = re.sub(r"[\s.-]", "", text).upper()
+        if not _NIF.match(nif) and not u.pop("_nif_retry", False):
+            u["_nif_retry"] = True
+            return [T("Mmm, no me cuadra. Son 8 números y una letra (o la letra del NIE/CIF). ¿Me lo repites?")]
+        neg["nif"] = nif
+        u["state"] = "ONB_ADDR"
+        return [T("¿Y tu dirección fiscal? (calle, número, código postal y pueblo)")]
+    if st == "ONB_ADDR":
+        neg["direccion"] = lugares.fix_address(text.strip(), lugares.provincia(text))
+        _learn_home(u)
+        u["state"] = "ONB_LOGO"
+        return [B("Por último, mándame una foto de tu logo 📷 para ponerlo en los documentos (o pulsa «Sin logo»).",
+                  [("nologo", "Sin logo")])]
+    if st == "ONB_LOGO":
+        return _finish_onboarding(u, "Sin problema, se puede añadir luego mandándome la foto.")
+    return []
+
+
+def _learn_home(u):
+    """Provincia y pueblo del propio pintor: orientan el audio y la corrección de pueblos de sus clientes."""
+    addr = u.get("negocio", {}).get("direccion")
+    u["provincia"] = lugares.provincia(addr)
+    lugares.remember(u, addr)
+
+
+def _prov(u):
+    if "provincia" not in u:
+        _learn_home(u)
+    return u.get("provincia")
+
+
+def _finish_onboarding(u, first):
+    u["state"] = "IDLE"
+    u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
+    u.setdefault("iva_defecto", 21.0)
+    return [T(first),
+            T(f"🎁 Tienes *{config.TRIAL_DAYS} días gratis*. Después son {config.PRICE_EUR_MONTH} €/mes y se paga aquí mismo "
+              "con un enlace (escribe «pagar» cuando quieras)."),
+            B(f"🎙️ Ya está. Mándame un audio con el trabajo, por ejemplo:\n\n{EJEMPLO}\n\n"
+              "Yo lo apunto, te lo enseño para que lo revises y te mando el PDF.", MENU)]
+
+
+# ---------------------------------------------------------------- reposo: comandos o dictado
+
+
+def _idle(u, text, bid, f):
+    if bid == "new" or f in {"presupuesto", "nuevo presupuesto", "nuevo"} or _raw(text) in {"nou pressupost", "nou"}:
+        return [T(f"🎙️ Cuéntamelo en un audio (o escríbelo): cliente, dirección y trabajos con medidas.\n\nEjemplo: {EJEMPLO}")]
+    if bid == "docs" or re.search(r"\bmis (documentos|presupuestos|facturas)\b|\bhistorial\b", f):
+        return _list_docs(u)
+    if bid == "prices" or re.search(r"\b(mis precios|tarifas?|precios)\b$", f):
+        return _list_prices(u)
+    if bid == "pay" or f in {"pagar", "pago", "suscripcion", "plan", "activar"}:
+        return _pay_msg(u)
+    m = re.search(r"\b(?:documentos?|pdf|presupuestos?|facturas?|todo)\s+en\s+(valenciano|valencia|catalan|catala|"
+                  r"castellano|espanol|castella)\b", f)
+    if m:
+        u["doc_lang"] = "es" if m.group(1).startswith(("castell", "espan")) else "ca"
+        return [T("✅ D'acord: a partir d'ara els documents ixen en valencià." if u["doc_lang"] == "ca"
+                  else "✅ Hecho: a partir de ahora los documentos salen en castellano.")]
+    if re.search(r"\b(estoy|voy) en modulos\b", f):
+        u["modulos"] = True
+        return [T("Apuntado: estás en módulos. En facturas a empresas aplicaré la retención del 1% de IRPF.")]
+    if f in GREET or _raw(text) in GREET:
+        return [B("¿Qué hacemos? También puedes mandarme directamente un audio con el trabajo.", MENU)]
+    if bid and bid.startswith(("to_invoice:", "excel:", "pdf:")):
+        kind, _, did = bid.partition(":")
+        doc = store.get_doc(u["id"], int(did))
+        if not doc:
+            return [T("No encuentro ese documento.")]
+        if kind == "excel":
+            return [D(docs_gen.make_xlsx(u, doc), f"📊 Excel de {doc['numero']}")]
+        if kind == "pdf":
+            return [D(docs_gen.make_pdf(u, doc), f"{doc['tipo'].capitalize()} {doc['numero']}")]
+        return _to_invoice(u, doc)
+    if f in {"excel", "pasamelo a excel", "en excel"}:
+        docs = store.list_docs(u["id"], 1)
+        return [D(docs_gen.make_xlsx(u, docs[0]), f"📊 Excel de {docs[0]['numero']}")] if docs else [T("Aún no tienes documentos.")]
+
+    # "pon el metro de techo a 9 euros"
+    nt = nlu.normalize(text)
+    m = re.search(r"\b(?:pon|cambia|sube|baja|actualiza|cobro)\s+(?:el precio (?:de|del) |el metro de |el |la |los |las )?(.+?)\s+a\s+(\d+(?:\.\d+)?)", nt)
+    if m and not re.search(r"\d+\s*(m2|ml|metros)", nt) and nlu.concept_key(m.group(1)):
+        return _set_price_by_name(u, m.group(1), float(m.group(2)))
+
+    # "pásalo a factura" / "factura del P-2026-0003" (sin trabajos nuevos)
+    tipo = "factura" if re.match(r"^(?:\w+ ){0,3}factura\b", f) else "presupuesto"
+    d = nlu.interpret(text, _tarifas(u))
+    if tipo == "factura" and not d["partidas"]:
+        num = re.search(r"p-?\s?(\d{4})-?\s?(\d{1,4})", f)
+        cands = store.list_docs(u["id"], 50, "presupuesto")
+        doc = next((x for x in cands if num and x["numero"].endswith(f"{num.group(1)}-{int(num.group(2)):04d}")), None) \
+            or (cands[0] if cands else None)
+        return _to_invoice(u, doc) if doc else [T("No tengo ningún presupuesto tuyo para pasar a factura todavía.")]
+    if not d["partidas"]:
+        return [B("No he pillado ningún trabajo con medidas 🤔. Cuéntamelo así:\n\n" + EJEMPLO, MENU)]
+    return _set_draft(u, d, tipo)
+
+
+# ---------------------------------------------------------------- borrador, preguntas y confirmación
+
+
+def _usual_lang(u):
+    """El idioma en que dicta casi siempre (2+ audios y 60 %+), o el del onboarding si lo eligió."""
+    hist = u.get("idiomas_voz") or {}
+    total = sum(hist.values())
+    if total >= 2:
+        lang, n = max(hist.items(), key=lambda kv: kv[1])
+        if n / total >= 0.6:
+            return lang
+    return "ca" if u.get("doc_lang") == "ca" else None
+
+
+def _tarifas(u):
+    return u.get("tarifas", {})
+
+
+def _learn_price(u, it, val):
+    """Guarda su precio con el nombre que él usa (y su clase interna si es un trabajo reconocido)."""
+    keys = nlu.tarifa_keys(it)
+    for k in keys:
+        u.setdefault("tarifas", {})[k] = val
+        u.setdefault("tarifas_nombres", {})[k] = {"n": it["concepto"], "u": it.get("unidad") or "ud"}
+    return bool(keys)
+
+
+def _set_price_by_name(u, said, val):
+    """«pon el techo a 9»: cambia los precios guardados que encajan con lo que dice; si no hay, lo apunta nuevo."""
+    key, p = nlu.concept_key(said), nlu._match_partida(said)
+    names = u.setdefault("tarifas_nombres", {})
+    words = set(key[2:].split())
+    hits = [k for k in _tarifas(u) if k == key or (p and k == p["id"]) or
+            (k.startswith("c:") and words and words <= set(k[2:].split()))]
+    if p:  # mismos trabajos dichos con otras palabras ("techo" / "pintar los techos")
+        hits += [k for k, v in names.items() if k.startswith("c:") and k not in hits and
+                 (nlu._match_partida(nlu.normalize(v["n"])) or {}).get("id") == p["id"]]
+    if not hits:
+        hits = [key]
+        names[key] = {"n": said[:1].upper() + said[1:], "u": p["unidad"] if p else "m2"}
+    for k in hits:
+        u.setdefault("tarifas", {})[k] = val
+    shown = names.get(hits[0], {"n": said, "u": p["unidad"] if p else "m2"})
+    return [T(f"✅ Precio actualizado: {shown['n']} → {nlu.money(val)}/{nlu.UNIT_LABEL.get(shown['u'], shown['u'])}")]
+
+
+def _set_draft(u, d, tipo, keep=None):
+    d["tipo"] = tipo
+    for k in ("origen", "_skip"):
+        if keep and keep.get(k):
+            d[k] = keep[k]
+    if u.get("modulos") and tipo == "factura" and re.match(r"^[A-W]", (d.get("cliente") or {}).get("nif") or "") \
+            and not re.match(r"^[XYZ]", d["cliente"]["nif"]):
+        d["retencion"] = 1
+    cli = d.get("cliente") or {}
+    note = d.pop("_dir_original", None)
+    if note and keep and cli.get("direccion") == (keep.get("cliente") or {}).get("direccion"):
+        d["_dir_original"] = note  # sigue siendo la misma dirección corregida
+    if cli.get("direccion"):
+        fixed = lugares.fix_address(cli["direccion"], _prov(u), u.get("lugares", []))
+        if not (keep and (keep.get("cliente") or {}).get("direccion") == cli["direccion"]):  # solo direcciones nuevas
+            town = lugares.municipio(fixed, _prov(u), u.get("lugares", []))
+            fixed = callejero.fix_street(fixed, town[0] if town else None)
+        if fixed != cli["direccion"]:
+            d["_dir_original"] = cli["direccion"]
+            cli["direccion"] = fixed
+    u["draft"] = nlu.finalize(d, _tarifas(u), u.get("iva_defecto", 21.0))
+    return _next_step(u)
+
+
+def _missing(u):
+    d = u["draft"]
+    falt = nlu.missing(d)
+    if d["tipo"] == "factura":
+        for k in ("cliente.direccion", "cliente.nif"):
+            if not d["cliente"].get(k.split(".")[1]) and k not in d.get("_skip", []):
+                falt.append(k)
+    return falt
+
+
+def _next_step(u):
+    d = u["draft"]
+    falt = _missing(u)
+    if "partidas" in falt:
+        u["state"] = "IDLE"
+        return [T("Me he quedado sin trabajos en la lista. Dímelos de nuevo.")]
+    precios = [int(x.split(":")[1]) for x in falt if x.startswith("precio:")]
+    if precios and not any(x == "cliente.nombre" for x in falt[:1]):
+        return _ask_prices(u, precios)
+    if falt:
+        field = falt[0]
+        u["state"], u["ask"] = "ASK", field
+        if field == "cliente.nombre":
+            return [T("¿A nombre de quién va? (nombre del cliente)")]
+        if field == "cliente.direccion":
+            return [B("¿Dirección del cliente? (para la factura)", [("skip", "Saltar")])]
+        if field == "cliente.nif":
+            return [B("¿NIF/DNI del cliente? Si es un particular y no lo tienes, pulsa «No tiene».", [("skip", "No tiene")])]
+        kind, i = field.split(":")
+        it = d["partidas"][int(i)]
+        name = it["concepto"] + (f" ({nlu.estancia_extra(it)})" if nlu.estancia_extra(it) else "")
+        if kind == "precio":
+            return [T(f"¿A cuánto cobras «{name}»? (precio por {nlu.UNIT_LABEL.get(it['unidad'], it['unidad'])})")]
+        return [T(f"¿Cuántos {nlu.UNIT_LABEL.get(it['unidad'])} son de «{name}»?")]
+    u["state"] = "DRAFT"
+    u.pop("ask", None)
+    return [B(summary(d), [("confirm", "✅ Sí, generar"), ("edit", "✏️ Corregir"), ("cancel", "❌ Cancelar")])]
+
+
+def _price_groups(d, idxs):
+    """Agrupa partidas sin precio que son el mismo trabajo (paredes del salón y de las habitaciones = un precio)."""
+    groups: dict[str, list[int]] = {}
+    for i in idxs:
+        it = d["partidas"][i]
+        keys = nlu.tarifa_keys(it)
+        groups.setdefault(keys[0] if keys else f"_{nlu.fold(it['concepto'])}", []).append(i)
+    return list(groups.values())
+
+
+def _ask_prices(u, idxs):
+    d = u["draft"]
+    groups = _price_groups(d, idxs)
+    u["state"], u["ask"], u["ask_groups"] = "ASK", "precios", groups
+    lines = []
+    for n, g in enumerate(groups, 1):
+        it = d["partidas"][g[0]]
+        extra = nlu.estancia_extra(it)
+        others = [d["partidas"][i]["concepto"] for i in g[1:]]
+        lines.append(f"{n}. {it['concepto']}{' (' + extra + ')' if extra else ''}"
+                     f"{' · también: ' + ', '.join(others) if others else ''} → €/"
+                     f"{nlu.UNIT_LABEL.get(it['unidad'], it['unidad'])}")
+    if len(groups) == 1:
+        return [T(f"💶 ¿A cuánto lo cobras?\n{lines[0][3:]}\n\nDime solo el precio, por ejemplo «7» o «6,50».")]
+    eje = ", ".join(["7", "8", "60", "12", "35"][: len(groups) - 1]) + " y " + ["9", "10", "45", "5", "14"][len(groups) % 5]
+    return [T("💶 ¿A cuánto cobras cada cosa? Dímelo en este orden, por audio o escrito:\n\n" + "\n".join(lines) +
+              f"\n\nPor ejemplo: «{eje}». También vale «las paredes a 7 y los techos a 8».")]
+
+
+def _answer_prices(u, text):
+    d, groups = u["draft"], u.get("ask_groups", [])
+    nt = nlu.normalize(text)
+    learned = []
+    # Trozo a trozo: "los techos a 8 y las paredes a 7" (por nombre) o "7, 8 y 60" (en orden), o mezclado.
+    pids = [d["partidas"][g[0]].get("partida_id") for g in groups]
+    gkeys = [set(nlu.concept_key(d["partidas"][g[0]]["concepto"])[2:].split()) for g in groups]
+    done: dict[int, float] = {}
+    carry = None
+    for seg in re.split(r",|;| y | luego | despues | ademas ", nt):
+        p = nlu._match_partida(seg)
+        nums = re.findall(r"\d+(?:\.\d+)?", seg)
+        if not nums:
+            carry = p or carry  # "las paredes, a 7"
+            continue
+        p = p or carry
+        carry = None
+        k = next((n for n, pid in enumerate(pids) if p and pid == p["id"] and n not in done), None)
+        sw = set(nlu.concept_key(seg)[2:].split())
+        if k is None and sw:  # por su nombre: "lo de encintar a 3"
+            k = next((n for n, kw in enumerate(gkeys) if n not in done and kw and sw & kw), None)
+        if k is None:
+            k = next((n for n in range(len(groups)) if n not in done), None)
+        if k is not None:
+            done[k] = float(nums[-1])
+    if not done:
+        return [T("No he pillado ningún precio 🤔. Dime solo los números en orden, por ejemplo «7, 8 y 60».")]
+    for k, val in done.items():
+        for i in groups[k]:
+            d["partidas"][i]["precio_unitario"], d["partidas"][i]["total"] = val, None
+    for g in groups:
+        it = d["partidas"][g[0]]
+        if it.get("precio_unitario") is not None and _learn_price(u, it, it["precio_unitario"]):
+            learned.append(it["concepto"])
+    u.pop("ask_groups", None)
+    extra = [T("👍 Apuntado. La próxima vez te propongo estos precios (siempre los podrás cambiar).")] if learned else []
+    return extra + _set_draft(u, d, d["tipo"], keep=d)
+
+
+def _answer(u, text, bid, f):
+    d, field = u["draft"], u.get("ask", "")
+    if field == "precios":
+        return _answer_prices(u, text)
+    if field.startswith("cliente."):
+        k = field.split(".")[1]
+        nt = nlu.normalize(text)
+        if bid == "skip" or f in SKIP or _raw(text) in SKIP:
+            d.setdefault("_skip", []).append(field)
+        elif k != "direccion" and (nlu._match_partida(nt) or re.search(r"\d+\s*(m2|ml|metros|euros)|^(quita|iva|cambia|pon)\b", nt)):
+            # no responde a la pregunta: es una corrección del borrador
+            return _set_draft(u, nlu.interpret(text, _tarifas(u), draft=d), d["tipo"], keep=d)
+        elif k == "nif" and not _NIF.match(re.sub(r"[\s.-]", "", text).upper()):
+            return [B("Eso no parece un NIF (8 números y letra, o letra + 7 números + letra/número). ¿Me lo repites?",
+                      [("skip", "No tiene")])]
+        else:
+            val = text.strip()
+            d["cliente"][k] = re.sub(r"[\s.-]", "", val).upper() if k == "nif" else (val.title() if k == "nombre" else val)
+        return _set_draft(u, d, d["tipo"], keep=d)
+    m = re.search(r"\d+(?:\.\d+)?", nlu.normalize(text))
+    if not m:
+        return [T("Dime solo el número, por favor 🙂")]
+    kind, i = field.split(":")
+    it = d["partidas"][int(i)]
+    val = float(m.group(0))
+    extra = []
+    if kind == "precio":
+        it["precio_unitario"], it["total"] = val, None
+        if _learn_price(u, it, val):
+            extra.append(T("👍 Me lo apunto como tu precio para la próxima vez."))
+    else:
+        it["cantidad"] = val
+        it.pop("_falta_cantidad", None)
+    return extra + _set_draft(u, d, d["tipo"], keep=d)
+
+
+def summary(d: dict) -> str:
+    c = d["cliente"]
+    L = [f"📋 *{d['tipo'].capitalize()}* — revisa que esté bien:", "", f"👤 {c['nombre']}"]
+    if c.get("nif"):
+        L.append(f"🪪 {c['nif']}")
+    if c.get("direccion"):
+        L.append(f"📍 {c['direccion']}")
+        if d.get("_dir_original"):
+            L.append(f"    _(lo he corregido con el callejero; había entendido «{d['_dir_original']}»)_")
+    L.append("")
+    for i, it in enumerate(d["partidas"], 1):
+        est = f" – {nlu.estancia_extra(it)}" if nlu.estancia_extra(it) else ""
+        q = f"{it['cantidad']:g}".replace(".", ",")
+        mark = " _(tu precio habitual)_" if it.get("_precio_guardado") else ""
+        L.append(f"{i}. {it['concepto']}{est}\n    {q} {nlu.UNIT_LABEL.get(it['unidad'], it['unidad'])} × "
+                 f"{nlu.money(it['precio_unitario'])}{mark} = *{nlu.money(it['importe'])}*")
+    L += ["", f"Base: {nlu.money(d['base'])}", f"IVA {d['iva']:g}%: {nlu.money(d['cuota_iva'])}"]
+    if d.get("retencion"):
+        L.append(f"Retención IRPF {d['retencion']:g}%: -{nlu.money(d['cuota_retencion'])}")
+    L.append(f"*TOTAL: {nlu.money(d['total'])}*")
+    if d["iva"] == 21:
+        L += ["", "💡 Si es la vivienda de un particular con más de 2 años, puede ir al 10% de IVA: dime «IVA 10»."]
+    L += ["", "¿Está todo bien?"]
+    return "\n".join(L)
+
+
+def _generate(u):
+    plan = u.get("plan", {})
+    if plan.get("status") != "activo" and time.time() > plan.get("hasta", 0):
+        return [T("⏳ Se ha terminado tu prueba gratis. Para seguir generando documentos activa tu plan:")] + _pay_msg(u)
+    d = {k: v for k, v in u.pop("draft").items() if not k.startswith("_")}
+    lugares.remember(u, d["cliente"].get("direccion"))
+    d["numero"] = store.next_number(u["id"], d["tipo"])
+    d["fecha"] = date.today().isoformat()
+    did = store.save_doc(u["id"], d)
+    u["state"] = "IDLE"
+    pdf = docs_gen.make_pdf(u, d)
+    btns = [(f"excel:{did}", "📊 Excel")]
+    if d["tipo"] == "presupuesto":
+        btns.append((f"to_invoice:{did}", "🧾 Pasar a factura"))
+    btns.append(("new", "📝 Otro presupuesto"))
+    return [D(pdf, f"{d['tipo'].capitalize()} {d['numero']} · {nlu.money(d['total'])}"),
+            B("Aquí lo tienes ✅. Reenvíaselo al cliente directamente desde este chat.", btns)]
+
+
+def _to_invoice(u, doc):
+    d = {k: v for k, v in doc.items() if k in ("cliente", "partidas", "iva", "notas", "retencion")}
+    d["origen"] = doc["numero"]
+    return [T(f"🧾 Preparo la factura a partir del presupuesto {doc['numero']}.")] + _set_draft(u, d, "factura")
+
+
+# ---------------------------------------------------------------- listados y pago
+
+
+def _list_docs(u):
+    docs = store.list_docs(u["id"], 8)
+    if not docs:
+        return [B("Todavía no tienes documentos. ¡Mándame un audio y hacemos el primero!", MENU)]
+    lines = ["📂 *Tus últimos documentos:*", ""]
+    for x in docs:
+        lines.append(f"• {x['numero']} · {x['cliente'].get('nombre')} · {nlu.money(x['total'])}")
+    btns = [(f"pdf:{x['id']}", x["numero"][:20]) for x in docs[:3]]
+    return [B("\n".join(lines) + "\n\nPulsa uno para recibir el PDF o escribe «factura del P-2026-0001».", btns)]
+
+
+def _list_prices(u):
+    t = _tarifas(u)
+    if not t:
+        return [T("💶 Aún no tengo precios tuyos. Cada pintor cobra distinto, así que no me invento ninguno: "
+                  "la primera vez que me dictes un trabajo sin precio te lo pregunto y me lo apunto.\n\n"
+                  "También puedes decírmelos ya: «pon el metro de pared a 7 euros», «el techo a 8»…")]
+    lines = ["💶 *Tus precios* (te los propongo cuando no me dices precio; siempre los revisas antes):", ""]
+    names = u.get("tarifas_nombres", {})
+    seen = set()
+    for k, v in t.items():
+        if k.startswith("c:"):  # con sus palabras
+            nm = names.get(k, {"n": k[2:].capitalize(), "u": "m2"})
+            if nlu.fold(nm["n"]) not in seen:
+                seen.add(nlu.fold(nm["n"]))
+                lines.append(f"• {nm['n']}: {nlu.money(v)}/{nlu.UNIT_LABEL.get(nm['u'], nm['u'])}")
+    cat = {p["id"]: p for p in nlu.vocab()["partidas"]}
+    named = {(nlu._match_partida(nlu.normalize(names[k]["n"])) or {}).get("id") for k in t if k.startswith("c:") and k in names}
+    for k, v in t.items():  # precios guardados antes solo por tipo de trabajo (sin sus palabras)
+        if k in cat and k not in named:
+            nombre = "Solo la habitación, sin decir el trabajo" if cat[k].get("generica") else cat[k]["nombre"]
+            lines.append(f"• {nombre}: {nlu.money(v)}/{nlu.UNIT_LABEL[cat[k]['unidad']]}")
+    lines += ["", "Para cambiar uno dime, por ejemplo: «pon el techo a 9 euros»."]
+    return [T("\n".join(lines))]
+
+
+def _pay_msg(u):
+    if config.PAYMENT_LINK:
+        url = f"{config.PAYMENT_LINK}?client_reference_id={u['id']}"
+    else:
+        url = f"{config.BASE_URL}/pago/{u['id']}"
+    plan = u.get("plan", {})
+    estado = "✅ Plan activo" if plan.get("status") == "activo" else \
+        f"🎁 Prueba gratis hasta el {time.strftime('%d/%m/%Y', time.localtime(plan.get('hasta', 0)))}"
+    return [T(f"{estado}.\n\nPlan PresuBot: {config.PRICE_EUR_MONTH} €/mes, sin permanencia. Presupuestos y facturas ilimitados.\n\n"
+              f"💳 Paga aquí (tarjeta, Apple Pay o Google Pay): {url}")]
+
+
+def mark_paid(uid: str) -> None:
+    u = store.get_user(uid)
+    u["plan"] = {"status": "activo", "hasta": time.time() + 31 * 86400}
+    store.save_user(u)
+    store.push_outbox(uid, [B("✅ ¡Pago recibido! Tu plan está activo. Gracias por confiar en PresuBot 🎨", MENU)])

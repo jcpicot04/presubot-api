@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f5c4d">
+<title>PresuBot</title>
+<style>
+:root{--bar:#0f5c4d;--bg:#ece5dd;--in:#fff;--out:#d9fdd3;--ink:#111b21;--mute:#667781;--accent:#0f5c4d;--btn:#027eb5}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink)}
+#app{display:flex;flex-direction:column;height:100dvh;max-width:560px;margin:auto;background:var(--bg)}
+header{background:var(--bar);color:#fff;display:flex;align-items:center;gap:12px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top))}
+.av{width:40px;height:40px;border-radius:50%;background:#fff;color:var(--bar);display:grid;place-items:center;font-weight:800}
+header .t{flex:1;line-height:1.2}header .t b{display:block;font-size:17px}header .t span{font-size:13px;opacity:.85}
+header button{background:none;border:0;color:#fff;font-size:22px;padding:4px 8px}
+#list{flex:1;overflow-y:auto;padding:12px 10px 6px;display:flex;flex-direction:column;gap:6px}
+.m{max-width:85%;padding:7px 9px 18px;border-radius:9px;position:relative;font-size:15.5px;line-height:1.35;box-shadow:0 1px .5px #0002;word-wrap:break-word}
+.m.bot{background:var(--in);align-self:flex-start;border-top-left-radius:2px}
+.m.me{background:var(--out);align-self:flex-end;border-top-right-radius:2px}
+.m time{position:absolute;right:8px;bottom:3px;font-size:11px;color:var(--mute)}
+.m a{color:var(--btn)}
+.btns{align-self:flex-start;max-width:85%;width:85%;display:flex;flex-direction:column;gap:4px;margin-top:-3px}
+.btns button{background:var(--in);border:0;border-radius:9px;padding:10px;color:var(--btn);font-size:15px;font-weight:500;box-shadow:0 1px .5px #0002}
+.btns button:disabled{opacity:.55}
+.doc{display:flex;align-items:center;gap:10px;background:#f5f6f6;border-radius:7px;padding:10px;text-decoration:none;color:var(--ink);margin-bottom:4px}
+.doc .ic{width:36px;height:42px;border-radius:4px;background:#e24c3c;color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center}
+.doc .ic.x{background:#1d7044}.doc small{display:block;color:var(--mute)}
+.typing{align-self:flex-start;background:var(--in);border-radius:9px;padding:10px 14px;color:var(--mute);font-size:14px}
+footer{display:flex;align-items:flex-end;gap:6px;padding:6px 6px max(6px,env(safe-area-inset-bottom))}
+.box{flex:1;display:flex;align-items:center;background:#fff;border-radius:24px;padding:4px 6px 4px 14px;min-height:46px}
+.box input{flex:1;border:0;outline:0;font-size:16px;background:none;color:var(--ink)}
+.box label{font-size:21px;padding:6px;cursor:pointer;color:var(--mute)}
+#act{width:46px;height:46px;border-radius:50%;border:0;background:var(--accent);color:#fff;font-size:20px;flex:none}
+#rec{display:none;flex:1;align-items:center;gap:10px;background:#fff;border-radius:24px;padding:0 14px;min-height:46px;color:#d33;font-weight:600}
+#rec .dot{width:10px;height:10px;border-radius:50%;background:#d33;animation:p 1s infinite}
+#rec button{margin-left:auto;border:0;background:none;color:var(--mute);font-size:14px}
+@keyframes p{50%{opacity:.2}}
+.recording #rec{display:flex}.recording .box{display:none}
+audio{width:220px;height:36px}
+.sys{align-self:center;background:#fff9c4;color:#54656f;font-size:12.5px;padding:5px 10px;border-radius:7px;text-align:center;max-width:90%}
+@media (prefers-color-scheme:dark){:root{--bg:#0b141a;--in:#202c33;--out:#005c4b;--ink:#e9edef;--mute:#8696a0;--btn:#53bdeb}
+ .box{background:#2a3942}#rec{background:#2a3942}.doc{background:#1a2329}.sys{background:#182229;color:#8696a0}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="av">PB</div>
+    <div class="t"><b>PresuBot</b><span id="st">en línea</span></div>
+    <button id="reset" title="Reiniciar demo">⟲</button>
+  </header>
+  <div id="list"></div>
+  <footer id="foot">
+    <div class="box">
+      <input id="txt" placeholder="Mensaje" autocomplete="off" enterkeyhint="send">
+      <label title="Foto (logo)">📎<input id="img" type="file" accept="image/*" hidden></label>
+      <label id="audfile" title="Audio" hidden>🎵<input id="aud" type="file" accept="audio/*" capture hidden></label>
+    </div>
+    <div id="rec"><span class="dot"></span><span id="rt">0:00</span><button id="rcancel">Cancelar</button></div>
+    <button id="act">🎤</button>
+  </footer>
+</div>
+<script>
+const $ = s => document.querySelector(s), list = $('#list'), txt = $('#txt'), act = $('#act');
+const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+let uid = store.get('pb_uid'); if(!uid){uid = Math.random().toString(36).slice(2,12); store.set('pb_uid', uid)}
+let hist = []; try{hist = JSON.parse(store.get('pb_hist_'+uid)||'[]')}catch(e){}
+const save = () => store.set('pb_hist_'+uid, JSON.stringify(hist.slice(-120)));
+const canMic = !!(window.isSecureContext && navigator.mediaDevices && window.MediaRecorder);
+if(!canMic) $('#audfile').hidden = false;
+
+const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = s => esc(s).replace(/\*([^*\n]+)\*/g,'<b>$1</b>').replace(/(^|\s)_([^_\n]+)_/g,'$1<i>$2</i>').replace(/(https?:\/\/[^\s<]+|\/pago\/[\w-]+)/g,'<a href="$1" target="_blank">$1</a>').replace(/\n/g,'<br>');
+const now = () => new Date().toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'});
+
+function render(m, persist=true){
+  if(persist){hist.push(m); save()}
+  const who = m.me ? 'me' : 'bot';
+  if(m.type==='sys'){const d=document.createElement('div');d.className='sys';d.textContent=m.text;list.append(d)}
+  else if(m.type==='audio'){const d=document.createElement('div');d.className='m me';d.innerHTML=`<audio controls src="${m.src||''}"></audio><time>${m.t}</time>`;list.append(d)}
+  else if(m.type==='document'){
+    const x = m.filename.endsWith('.xlsx'), d=document.createElement('div'); d.className='m '+who;
+    d.innerHTML=`<a class="doc" href="${m.url}" target="_blank"><span class="ic ${x?'x':''}">${x?'XLS':'PDF'}</span><span>${esc(m.filename)}<small>Toca para abrir</small></span></a>${fmt(m.caption||'')}<time>${m.t}</time>`;
+    list.append(d)}
+  else {const d=document.createElement('div');d.className='m '+who;d.innerHTML=fmt(m.text||'')+`<time>${m.t}</time>`;list.append(d)
+    if(m.type==='buttons'){const b=document.createElement('div');b.className='btns';
+      m.buttons.forEach(x=>{const e=document.createElement('button');e.textContent=x.title;e.onclick=()=>send({button_id:x.id,button_title:x.title},{me:1,type:'text',text:x.title});b.append(e)});list.append(b)}}
+  list.scrollTop = list.scrollHeight;
+}
+
+async function send(fields, echo){
+  if(echo) render({...echo, t:now()});
+  const fd = new FormData(); fd.append('uid', uid);
+  for(const [k,v] of Object.entries(fields)) fd.append(k, v);
+  const ty = document.createElement('div'); ty.className='typing'; ty.textContent = fields.kind==='audio' ? '🎧 escuchando el audio…' : 'escribiendo…';
+  list.append(ty); list.scrollTop = list.scrollHeight; $('#st').textContent='escribiendo…';
+  try{
+    const r = await fetch('/api/send',{method:'POST',body:fd}); const j = await r.json();
+    ty.remove(); for(const m of j.messages) render({...m, t:now()});
+  }catch(e){ty.remove(); render({type:'sys', text:'Sin conexión con el servidor'}, false)}
+  $('#st').textContent='en línea';
+}
+
+function sendText(){const v=txt.value.trim(); if(!v) return; txt.value=''; toggle(); send({text:v},{me:1,type:'text',text:v})}
+txt.addEventListener('keydown', e => {if(e.key==='Enter') sendText()});
+txt.addEventListener('input', toggle);
+function toggle(){act.textContent = txt.value.trim() ? '➤' : '🎤'}
+
+$('#img').onchange = e => {const f=e.target.files[0]; if(!f) return;
+  const r=new FileReader(); r.onload=()=>{render({me:1,type:'text',text:'📷 '+f.name,t:now()}); send({file:f,kind:'image'})}; r.readAsDataURL(f); e.target.value=''};
+$('#aud').onchange = e => {const f=e.target.files[0]; if(!f) return;
+  render({me:1,type:'audio',src:URL.createObjectURL(f),t:now()}, false); hist.push({me:1,type:'text',text:'🎤 Audio',t:now()}); save();
+  send({file:f,kind:'audio'}); e.target.value=''};
+
+let rec=null, chunks=[], timer=null, t0=0, cancelled=false;
+act.onclick = async () => {
+  if(txt.value.trim()) return sendText();
+  if(!canMic){ $('#aud').click(); return }
+  if(rec && rec.state==='recording'){ rec.stop(); return }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    rec = new MediaRecorder(stream); chunks=[]; cancelled=false;
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = () => {stream.getTracks().forEach(t=>t.stop()); clearInterval(timer); $('#foot').classList.remove('recording'); act.textContent='🎤';
+      if(cancelled || !chunks.length) return;
+      const type = rec.mimeType || 'audio/webm', blob = new Blob(chunks,{type});
+      const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
+      render({me:1,type:'audio',src:URL.createObjectURL(blob),t:now()}, false); hist.push({me:1,type:'text',text:'🎤 Audio',t:now()}); save();
+      send({file:new File([blob],'nota.'+ext,{type}),kind:'audio'})};
+    rec.start(); t0=Date.now(); $('#foot').classList.add('recording'); act.textContent='➤';
+    timer = setInterval(()=>{const s=Math.floor((Date.now()-t0)/1000); $('#rt').textContent=`${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`},250);
+  }catch(e){render({type:'sys',text:'No hay permiso de micrófono. Usa el 🎵 para mandar un audio grabado.'},false); $('#audfile').hidden=false}
+};
+$('#rcancel').onclick = () => {cancelled=true; rec && rec.stop()};
+
+$('#reset').onclick = async () => {if(!confirm('¿Reiniciar la demo desde cero?')) return;
+  const fd=new FormData(); fd.append('uid',uid); await fetch('/api/reset',{method:'POST',body:fd});
+  hist=[]; save(); list.innerHTML=''; send({text:'Hola'},{me:1,type:'text',text:'Hola'})};
+
+setInterval(async()=>{try{const r=await fetch('/api/poll?uid='+uid); const j=await r.json(); j.messages.forEach(m=>render({...m,t:now()}))}catch(e){}},3000);
+
+hist.forEach(m=>render(m,false));
+if(!hist.length) send({text:'Hola'},{me:1,type:'text',text:'Hola'});
+if(!canMic) render({type:'sys',text:'Micrófono directo no disponible por http: usa 🎵 para grabar/enviar un audio.'},false);
+</script>
+</body>
+</html>

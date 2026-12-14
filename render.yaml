@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: presubot-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements-cloud.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHONIOENCODING
+        value: utf-8
+      - key: LLM_ENABLED
+        value: off
+      - key: LLM_MODE
+        value: off
+      - key: STT_BACKEND
+        value: cloudflare
+      - key: CALLEJERO
+        value: on
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_API_TOKEN
+        sync: false
