@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements-cloud.txt
 COPY app ./app
 COPY assets ./assets
 COPY datos ./datos
+COPY design ./design
 COPY idiomas ./idiomas
 COPY sectores ./sectores
 COPY static ./static
