@@ -878,8 +878,16 @@ def parse_rules(text: str) -> dict:
             room = _room_phrase(prev.get("concepto") or "")
             if room:
                 it["concepto"] = f"{m.group(1)} {room}"
-    if not items:
-        items = _extract_lump_sum(text, cli)
+    if not items or (
+        len(items) == 1
+        and items[0]["cantidad"] is None
+        and items[0]["precio_unitario"] is None
+        and items[0]["total"] is None
+        and re.search(r"\b(?:seg[uú]n\s+presupuesto|trabajos?\s+de\s+pintura|precio\s+(?:es|cerrado))\b", text, re.I)
+    ):
+        lump = _extract_lump_sum(text, cli)
+        if lump:
+            items = lump
     return {"cliente": cli, "partidas": items, "iva": iva, "fecha": _extract_fecha(text),
             "notas": None, "_texto": text, "_motor": "reglas"}
 
