@@ -452,10 +452,11 @@ def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
         concepto = re.sub(r"\b(?:m[aá]s|con)?\s*(?:un\s+)?iva\b.*$", "", concepto, flags=re.I)
         concepto = re.sub(r"\s+", " ", concepto).strip(" ,;.-")
 
-    # Recortar cualquier frase de precio o IVA que quedara pegada al concepto
-    concepto = re.sub(r"[.,;\s]*\b(?:el\s+)?(?:precio|importe|total)\s+(?:de\s+los?\s+trabajos?\s+)?(?:es|son|de)?\s*\d+.*$", "", concepto, flags=re.I)
+    # Recortar cualquier frase de precio, IVA o "%" suelto que quedara pegado al concepto
+    concepto = re.sub(r"[.,;\s]*\b(?:el\s+)?(?:precio|importe|total)\b.*$", "", concepto, flags=re.I)
     concepto = re.sub(r"[.,;\s]*\b(?:m[aá]s|con)?\s*(?:un\s+)?iva\b.*$", "", concepto, flags=re.I)
-    concepto = re.sub(r"[.,;\s]*\bpor\s+\d+(?:[.,]\d+)?\s*(?:euros?|€).*$", "", concepto, flags=re.I).strip(" ,;.")
+    concepto = re.sub(r"[.,;\s]*\bpor\s+\d+(?:[.,]\d+)?\s*(?:euros?|€).*$", "", concepto, flags=re.I)
+    concepto = re.sub(r"\s*%\s*$", "", concepto).strip(" ,;.")
     if not concepto or len(concepto) < 4:
         concepto = "Trabajos de pintura según presupuesto"
     concepto = concepto[:1].upper() + concepto[1:]
