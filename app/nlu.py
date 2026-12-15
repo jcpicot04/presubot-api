@@ -403,12 +403,22 @@ def _strip_fecha(t: str) -> str:
     return t
 
 
+_IVA_CLAUSE_RX = re.compile(
+    r"\b(?:(?:mas|con|y)\s+)?(?:un\s+)?(?:\d{1,2}\s*(?:%|por ciento)\s+(?:de\s+)?iva|iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?)\b",
+    re.I,
+)
+
+
+def _strip_iva(t: str) -> str:
+    """Quita cláusulas de IVA ('más 10% de IVA', 'IVA del 10%') para que el 10 nunca se tome como 10 m²."""
+    return _IVA_CLAUSE_RX.sub(" ", t)
+
+
 def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
     """Fallback para trabajos a precio cerrado / partida alzada sin medidas:
     'por los trabajos de pintura realizados en el patio de luces según presupuesto. El precio es 495 (euros)'."""
     t_norm = _strip_fecha(normalize(raw))
-    # Quitar cláusulas de IVA para no confundir "10%" con un importe
-    t_no_iva = re.sub(r"\b(?:mas|con)?\s*(?:un\s+)?(?:\d{1,2}\s*(?:%|por ciento)\s+de\s+iva|iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?)", " ", t_norm)
+    t_no_iva = _strip_iva(t_norm)
     mp = re.search(
         r"\b(?:el\s+)?(?:precio(?:\s+(?:de\s+los?\s+trabajos?|trabajos?|total))?\s*(?:es|son|de)|"
         r"importe(?:\s+(?:es|de))|total(?:\s+(?:es|de)))\s+(\d+(?:\.\d+)?)(?:\s*euros?)?\b",
@@ -417,11 +427,7 @@ def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
         r"\b(?:por\s+(?:un\s+(?:importe|total)\s+de)?|son|cuesta)\s+(\d+(?:\.\d+)?)\s*euros?\b",
         t_no_iva,
     ) or re.search(r"\b(\d+(?:\.\d+)?)\s*euros?\b", t_no_iva)
-    if not mp:
-        return []
-    price = float(mp.group(1))
-    if price <= 0:
-        return []
+    price = float(mp.group(1)) if mp and float(mp.group(1)) > 0 else None
 
     # Buscar descripción explícita: "por los trabajos de..." o "por pintar..."
     mc = re.search(
@@ -429,6 +435,8 @@ def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
         raw,
         re.I,
     )
+    if price is None and not mc:
+        return []
     if mc:
         concepto = re.sub(r"^(?:los|las|el|la|els|les)\s+", "", mc.group(1).strip(" ,;."), flags=re.I)
     else:
@@ -734,9 +742,11 @@ def escrito(text: str) -> str:
 def parse_rules(text: str) -> dict:
     text = escrito(text)
     t = normalize(text)
-    # fuera dirección, códigos postales y fechas: "calle mayor 5" / "fecha es el 3 del 12 de 2026" no son metros
+    iva = _extract_iva(t)
+    # fuera dirección, códigos postales, fechas e IVA: "10% de IVA" o "fecha 3 del 12" no son m²
     t = _ADDR_NORM.sub(" ", t)
     t = _strip_fecha(t)
+    t = _strip_iva(t)
     t = re.sub(r"\b[0-5]\d{4}\b", " ", t)
     t = _DIMS.sub(lambda m: f"{float(m.group(1)) * float(m.group(2)):g}", t)
     # "tres habitaciones de doce, o sea treinta y seis": la cuenta repetida no es otra medida
@@ -870,7 +880,7 @@ def parse_rules(text: str) -> dict:
                 it["concepto"] = f"{m.group(1)} {room}"
     if not items:
         items = _extract_lump_sum(text, cli)
-    return {"cliente": cli, "partidas": items, "iva": _extract_iva(t), "fecha": _extract_fecha(text),
+    return {"cliente": cli, "partidas": items, "iva": iva, "fecha": _extract_fecha(text),
             "notas": None, "_texto": text, "_motor": "reglas"}
 
 
