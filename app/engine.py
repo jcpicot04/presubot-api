@@ -131,9 +131,10 @@ def _extract_nif(text: str) -> str | None:
     m = _NIF_FIND.search(text or "")
     if m:
         return re.sub(r"[\s.-]", "", m.group(1)).upper()
-    compact = re.sub(r"[\s.-]", "", text or "").upper()
-    m2 = _NIF_FIND.search(compact)
-    return m2.group(1).upper() if m2 else None
+    # Colapsar espacios/guiones entre dígitos consecutivos (Whisper suele dictar "H 96 173 265")
+    glued = re.sub(r"(?<=\d)[\s.-]+(?=\d)", "", text or "")
+    m2 = _NIF_FIND.search(glued)
+    return re.sub(r"[\s.-]", "", m2.group(1)).upper() if m2 else None
 
 
 def _onboarding(u, st, text, bid, f):
