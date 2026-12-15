@@ -333,9 +333,10 @@ def _extract_client(raw: str) -> dict:
                   r"carretera|urbanizaci[oó]n?|urb\.|barrio|barri|ronda|traves[ií]a|travessia|pol[ií]gono|pol[ií]gon)\s+"
                   r"[^,;\n]+?" + _ADDR_NUM.replace("atico", "[aá]tico") +
                   r")(?=,|;|\n|\.\s|\.$|$|\s+[yi]\s+(?:hay|hi ha|son|són|pintar|quitar|llevar|el|la)\b|"
-                  r"\s+(?:hay|hi ha|son|són|que)\s)", t)
+                  r"\s+(?:hay|hi ha|son|són|que)\s|\s+(?:a\s+fecha|con\s+fecha|fecha|por\s+los?\s+trabajos?|por\s+trabajos?|seg[uú]n)\b)", t)
     if m:
-        cli["direccion"] = re.sub(r"\b(\w)", lambda x: x.group(1).upper(), m.group(1).strip(), count=0)
+        raw_addr = re.sub(r"\s+a$", "", m.group(1).strip(), flags=re.I) if re.match(r"\s+fecha\b", t[m.end():]) else m.group(1).strip()
+        cli["direccion"] = re.sub(r"\b(\w)", lambda x: x.group(1).upper(), raw_addr, count=0)
         for w in (" De ", " Del ", " La ", " El ", " D'", " Dels "):
             cli["direccion"] = cli["direccion"].replace(w, w.lower())
     m = re.search(r"\b(\d{8}[a-z]|[xyz]\d{7}[a-z]|[abcdefghjnpqrsuvw]\d{7}[0-9a-j])\b", t)
@@ -348,8 +349,103 @@ def _extract_client(raw: str) -> dict:
 
 
 def _extract_iva(t: str) -> float | None:
-    m = re.search(r"\biva\s*(\d{1,2})\b", t)
+    m = re.search(r"\biva\s*(?:del?\s+|al?\s+)?(\d{1,2})\b", t)
     return float(m.group(1)) if m and m.group(1) in ("0", "4", "10", "21") else None
+
+
+_MONTHS = {
+    "enero": 1, "gener": 1, "febrero": 2, "febrer": 2, "marzo": 3, "marc": 3, "abril": 4,
+    "mayo": 5, "maig": 5, "junio": 6, "juny": 6, "julio": 7, "juliol": 7, "agosto": 8, "agost": 8,
+    "septiembre": 9, "setembre": 9, "octubre": 10, "noviembre": 11, "novembre": 11,
+    "diciembre": 12, "desembre": 12,
+}
+
+
+def _extract_fecha(raw: str) -> str | None:
+    """Extrae una fecha explícita ('a fecha del 3 del 12 de 2026', '03/12/2026', '3 de diciembre de 2026')."""
+    from datetime import date
+    t = fold(raw)
+    # 1) "a fecha del 3 del 12 de 2026" o "3/12/2026" o "03-12-2026"
+    m = re.search(r"\b(?:(?:a|con|de)\s+)?fecha\s+(?:del?\s+)?(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{2,4})\b", t)
+    if not m:
+        m = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", t)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+    # 2) "3 de diciembre de 2026"
+    m = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)(?:\s+(?:de|del)\s+(\d{4}))?\b", t)
+    if m and m.group(2) in _MONTHS:
+        d, mo = int(m.group(1)), _MONTHS[m.group(2)]
+        y = int(m.group(3)) if m.group(3) else date.today().year
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
+    """Fallback para trabajos a precio cerrado / partida alzada sin medidas:
+    'por los trabajos de pintura realizados en el patio de luces según presupuesto. El precio es 495 euros'."""
+    t_norm = normalize(raw)
+    # Quitar cláusulas de IVA para no confundir "10%" con un importe
+    t_no_iva = re.sub(r"\b(?:mas|con)?\s*(?:un\s+)?iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?", " ", t_norm)
+    mp = re.search(
+        r"\b(?:el\s+)?(?:precio(?:\s+(?:de\s+los?\s+trabajos?|trabajos?|total))?\s*(?:es|son|de)?|"
+        r"importe(?:\s+(?:es|de))?|total(?:\s+(?:es|de))?|por\s+(?:un\s+(?:importe|total)\s+de)?|son|cuesta)\s+"
+        r"(\d+(?:\.\d+)?)\s*euros?\b",
+        t_no_iva,
+    ) or re.search(r"\b(\d+(?:\.\d+)?)\s*euros?\b", t_no_iva)
+    if not mp:
+        return []
+    price = float(mp.group(1))
+    if price <= 0:
+        return []
+
+    # Buscar descripción explícita: "por los trabajos de..." o "por pintar..."
+    mc = re.search(
+        r"\bpor\s+((?:los\s+)?(?:trabajos?|treballs?|pintar|pintura|lacar|reparaci[oó]n|saneamiento|alisar|obras?)[^.\n]+)",
+        raw,
+        re.I,
+    )
+    if mc:
+        concepto = re.sub(r"^(?:los|las|el|la|els|les)\s+", "", mc.group(1).strip(" ,;."), flags=re.I)
+    else:
+        # Limpiar cabecera de petición, cliente, dirección, fecha y precio
+        concepto = raw
+        concepto = re.sub(r"^\s*(?:necesito que me hagas|hazme|quiero|preparame|prepárame|dame|factura|presupuesto|pressupost)\b[^,.\n]*?(?:\bpara\b)?", "", concepto, flags=re.I)
+        if cli.get("nombre"):
+            concepto = re.sub(re.escape(cli["nombre"]), "", concepto, flags=re.I)
+        if cli.get("direccion"):
+            concepto = re.sub(re.escape(cli["direccion"]), "", concepto, flags=re.I)
+        concepto = re.sub(r"\b(?:a|con)?\s*fecha\s+[^,.\n]+", "", concepto, flags=re.I)
+        concepto = re.sub(r"\b(?:el\s+)?(?:precio|importe|total)[^.\n]*?\d+[^.\n]*", "", concepto, flags=re.I)
+        concepto = re.sub(r"\b(?:m[aá]s|con)?\s*(?:un\s+)?iva\b.*$", "", concepto, flags=re.I)
+        concepto = re.sub(r"\s+", " ", concepto).strip(" ,;.-")
+
+    # Recortar cualquier frase de precio o IVA que quedara pegada al concepto
+    concepto = re.sub(r"[.,;\s]*\b(?:el\s+)?(?:precio|importe|total)\s+(?:de\s+los?\s+trabajos?\s+)?(?:es|son|de)?\s*\d+.*$", "", concepto, flags=re.I)
+    concepto = re.sub(r"[.,;\s]*\b(?:m[aá]s|con)?\s*(?:un\s+)?iva\b.*$", "", concepto, flags=re.I)
+    concepto = re.sub(r"[.,;\s]*\bpor\s+\d+(?:[.,]\d+)?\s*(?:euros?|€).*$", "", concepto, flags=re.I).strip(" ,;.")
+    if not concepto or len(concepto) < 4:
+        concepto = "Trabajos de pintura según presupuesto"
+    concepto = concepto[:1].upper() + concepto[1:]
+
+    return [{
+        "partida_id": None,
+        "concepto": concepto,
+        "estancia": None,
+        "cantidad": 1.0,
+        "unidad": "pa",
+        "precio_unitario": price,
+        "total": price,
+        "_clase": None,
+    }]
 
 
 # número y piso tras el nombre de la calle: ", 74 bajo b", " n 5, 3º 2ª", " numero 12 puerta 4"
@@ -755,8 +851,10 @@ def parse_rules(text: str) -> dict:
             room = _room_phrase(prev.get("concepto") or "")
             if room:
                 it["concepto"] = f"{m.group(1)} {room}"
-    return {"cliente": cli, "partidas": items, "iva": _extract_iva(t), "notas": None,
-            "_texto": text, "_motor": "reglas"}
+    if not items:
+        items = _extract_lump_sum(text, cli)
+    return {"cliente": cli, "partidas": items, "iva": _extract_iva(t), "fecha": _extract_fecha(text),
+            "notas": None, "_texto": text, "_motor": "reglas"}
 
 
 # ---------------------------------------------------------------- motor LLM (Qwen local)

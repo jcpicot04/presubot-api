@@ -216,8 +216,8 @@ def _idle(u, text, bid, f):
     if m and not re.search(r"\d+\s*(m2|ml|metros)", nt) and nlu.concept_key(m.group(1)):
         return _set_price_by_name(u, m.group(1), float(m.group(2)))
 
-    # "pásalo a factura" / "factura del P-2026-0003" (sin trabajos nuevos)
-    tipo = "factura" if re.match(r"^(?:\w+ ){0,3}factura\b", f) else "presupuesto"
+    # "pásalo a factura" / "factura del P-2026-0003" / "necesito que me hagas una factura para..."
+    tipo = "factura" if re.match(r"^(?:\w+ ){0,8}(?:una |la )?factura\b", f) else "presupuesto"
     d = nlu.interpret(text, _tarifas(u))
     if tipo == "factura" and not d["partidas"]:
         num = re.search(r"p-?\s?(\d{4})-?\s?(\d{1,4})", f)
@@ -278,8 +278,8 @@ def _set_price_by_name(u, said, val):
 
 def _set_draft(u, d, tipo, keep=None):
     d["tipo"] = tipo
-    for k in ("origen", "_skip"):
-        if keep and keep.get(k):
+    for k in ("origen", "_skip", "fecha"):
+        if keep and keep.get(k) and not d.get(k):
             d[k] = keep[k]
     if u.get("modulos") and tipo == "factura" and re.match(r"^[A-W]", (d.get("cliente") or {}).get("nif") or "") \
             and not re.match(r"^[XYZ]", d["cliente"]["nif"]):
@@ -476,7 +476,7 @@ def _generate(u):
     d = {k: v for k, v in u.pop("draft").items() if not k.startswith("_")}
     lugares.remember(u, d["cliente"].get("direccion"))
     d["numero"] = store.next_number(u["id"], d["tipo"])
-    d["fecha"] = date.today().isoformat()
+    d["fecha"] = d.get("fecha") or date.today().isoformat()
     did = store.save_doc(u["id"], d)
     u["state"] = "IDLE"
     pdf = docs_gen.make_pdf(u, d)

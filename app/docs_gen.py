@@ -171,7 +171,12 @@ def make_pdf(user: dict, doc: dict) -> Path:
     y += ch + SP["gap"]
 
     # 4 · Partidas (tarjeta con cabecera lavanda)
-    cols = [(t["concepto"], 92, "L"), (t["cant"], 18, "R"), (t["ud"], 14, "C"), (t["precio"], 28, "R"), (t["importe"], 30, "R")]
+    # Si todas las partidas son a precio cerrado (unidad "pa"), usamos tabla limpia de 2 columnas (Descripción | Importe)
+    lump_sum_only = bool(doc["partidas"]) and all(it.get("unidad") == "pa" for it in doc["partidas"])
+    if lump_sum_only:
+        cols = [(t["concepto"], 144, "L"), (t["importe"], 38, "R")]
+    else:
+        cols = [(t["concepto"], 92, "L"), (t["cant"], 18, "R"), (t["ud"], 14, "C"), (t["precio"], 28, "R"), (t["importe"], 30, "R")]
     scale = W / sum(w for _, w, _ in cols)
     cols = [(n, w * scale, a) for n, w, a in cols]
     cw = cols[0][1] - 2 * PAD
@@ -229,7 +234,9 @@ def make_pdf(user: dict, doc: dict) -> Path:
             pdf.cell(cw, 4, est)
         unit = UNIT_LABEL.get(it["unidad"], it["unidad"])
         unit = UNIT_CA.get(it["unidad"], unit) if lang == "ca" else unit
-        vals = [f"{it['cantidad']:g}".replace(".", ","), unit, money(it["precio_unitario"]), money(it["importe"])]
+        vals = [money(it["importe"])] if lump_sum_only else [
+            f"{it['cantidad']:g}".replace(".", ","), unit, money(it["precio_unitario"]), money(it["importe"])
+        ]
         x = M + cols[0][1]
         pdf.font(S["body"])
         for (n, w, a), v in zip(cols[1:], vals):
