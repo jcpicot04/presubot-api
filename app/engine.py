@@ -116,6 +116,24 @@ def _dispatch(u: dict, msg: dict) -> list[dict]:
 # ---------------------------------------------------------------- alta
 
 _NIF = re.compile(r"^(\d{8}[A-Z]|[XYZ]\d{7}[A-Z]|[ABCDEFGHJNPQRSUVW]\d{7}[0-9A-J])$")
+_NIF_FIND = re.compile(
+    r"(?<![A-Z0-9])("
+    r"\d{8}[\s.-]?[A-Z]|"
+    r"[XYZ][\s.-]?\d{7}[\s.-]?[A-Z]|"
+    r"[ABCDEFGHJNPQRSUVW][\s.-]?\d{7}[\s.-]?[0-9A-J]"
+    r")(?![A-Z0-9])",
+    re.I,
+)
+
+
+def _extract_nif(text: str) -> str | None:
+    """Extrae NIF/NIE/CIF aunque venga dentro de una frase ('El cif es h 96173265', 'H-96173265', 'H 96 173 265')."""
+    m = _NIF_FIND.search(text or "")
+    if m:
+        return re.sub(r"[\s.-]", "", m.group(1)).upper()
+    compact = re.sub(r"[\s.-]", "", text or "").upper()
+    m2 = _NIF_FIND.search(compact)
+    return m2.group(1).upper() if m2 else None
 
 
 def _onboarding(u, st, text, bid, f):
@@ -419,12 +437,15 @@ def _answer(u, text, bid, f):
         elif k != "direccion" and (nlu._match_partida(nt) or re.search(r"\d+\s*(m2|ml|metros|euros)|^(quita|iva|cambia|pon)\b", nt)):
             # no responde a la pregunta: es una corrección del borrador
             return _set_draft(u, nlu.interpret(text, _tarifas(u), draft=d), d["tipo"], keep=d)
-        elif k == "nif" and not _NIF.match(re.sub(r"[\s.-]", "", text).upper()):
-            return [B("Eso no parece un NIF (8 números y letra, o letra + 7 números + letra/número). ¿Me lo repites?",
-                      [("skip", "No tiene")])]
+        elif k == "nif":
+            nif_val = _extract_nif(text)
+            if not nif_val:
+                return [B("Eso no parece un NIF/CIF (8 números y letra, o letra + 7 números + letra/número). ¿Me lo repites?",
+                          [("skip", "No tiene")])]
+            d["cliente"][k] = nif_val
         else:
             val = text.strip()
-            d["cliente"][k] = re.sub(r"[\s.-]", "", val).upper() if k == "nif" else (val.title() if k == "nombre" else val)
+            d["cliente"][k] = val.title() if k == "nombre" else val
         return _set_draft(u, d, d["tipo"], keep=d)
     m = re.search(r"\d+(?:\.\d+)?", nlu.normalize(text))
     if not m:
