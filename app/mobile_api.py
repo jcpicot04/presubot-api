@@ -602,6 +602,9 @@ class Base64LogoPayload(BaseModel):
     ext: str = ".png"
 
 
+MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
 @router.post("/logo-b64")
 def upload_logo_b64(payload: Base64LogoPayload):
     u_id = _muid(payload.uid)
@@ -609,11 +612,14 @@ def upload_logo_b64(payload: Base64LogoPayload):
     d.mkdir(parents=True, exist_ok=True)
     ext = payload.ext if payload.ext.startswith(".") else f".{payload.ext}"
     ext = ext.lower()[:6] or ".png"
-    path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
     try:
-        path.write_bytes(base64.b64decode(payload.image_base64))
+        raw = base64.b64decode(payload.image_base64)
     except Exception:
         raise HTTPException(400, "Imagen base64 inválida")
+    if len(raw) > MAX_LOGO_BYTES:
+        raise HTTPException(413, "El logo supera el tamaño máximo permitido (2 MB)")
+    path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
+    path.write_bytes(raw)
     u = store.get_user(u_id)
     u.setdefault("negocio", {})["logo"] = str(path)
     store.save_user(u)
