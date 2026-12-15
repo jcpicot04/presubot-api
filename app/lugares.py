@@ -116,14 +116,33 @@ def _candidates(addr: str):
             yield start, end, addr[start:end], street_run
 
 
-def _lookup(text: str, prov: str | None, known: set[str], fuzzy: bool):
+def _prov_set(prov) -> set[str]:
+    if not prov:
+        return set()
+    if isinstance(prov, str):
+        return {prov}
+    return {str(p) for p in prov if p}
+
+
+def province_hints(prov) -> list[str]:
+    """Nombres de las provincias donde trabaja el pintor para pasarlos como pista a Whisper."""
+    out: list[str] = []
+    for code in _prov_set(prov):
+        for name in PROVINCIAS.get(code, []):
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def _lookup(text: str, prov, known: set[str], fuzzy: bool):
     """(nombre, provincia, parecido) del municipio más parecido, o None."""
     idx, by_initial = _index()
+    provs = _prov_set(prov)
     f = fold(text)
     for key in (f, _strip_art(f), re.sub(r"^(?:d'|de |del )", "", f)):
         if key in idx:
             opts = idx[key]
-            best = next((o for o in opts if o[1] == prov), opts[0])
+            best = next((o for o in opts if o[1] in provs), opts[0])
             return best[0], best[1], 1.0
     if not fuzzy or len(_strip_art(f)) < 5:
         return None
@@ -138,23 +157,25 @@ def _lookup(text: str, prov: str | None, known: set[str], fuzzy: bool):
             continue
         r = sm.ratio()
         for name, p in idx[k]:
-            score = r + (0.04 if prov and p == prov else 0) + (0.06 if fold(name) in known else 0)
-            local = (prov and p == prov) or fold(name) in known
-            need = (0.83 if len(core) >= 6 else 0.86) if local else (0.86 if not prov else 0.93)
+            in_prov = bool(provs and p in provs)
+            score = r + (0.04 if in_prov else 0) + (0.06 if fold(name) in known else 0)
+            local = in_prov or fold(name) in known
+            need = (0.83 if len(core) >= 6 else 0.86) if local else (0.86 if not provs else 0.93)
             if r >= need - (0.06 if fold(name) in known else 0) and (best is None or score > best[3]):
                 best = (name, p, r, score)
     return best[:3] if best else None
 
 
-def municipio(addr: str | None, prov: str | None = None, known=()) -> tuple[str, str] | None:
+def municipio(addr: str | None, prov=None, known=()) -> tuple[str, str] | None:
     """Pueblo (nombre oficial, provincia) que aparece en la dirección, si lo hay."""
     if not addr:
         return None
+    provs = _prov_set(prov)
     known = {fold(k) for k in known}
     found = []
     for start, end, text, in_street in _candidates(addr):
-        hit = _lookup(text, prov, known, fuzzy=False)
-        if hit and (not in_street or (prov and hit[1] == prov) or fold(hit[0]) in known):
+        hit = _lookup(text, provs, known, fuzzy=False)
+        if hit and (not in_street or (provs and hit[1] in provs) or fold(hit[0]) in known):
             in_parens = addr[:start].count("(") > addr[:start].count(")")
             found.append((not in_street, not in_parens, start, hit))
     if not found:
@@ -163,17 +184,18 @@ def municipio(addr: str | None, prov: str | None = None, known=()) -> tuple[str,
     return hit[0], hit[1]
 
 
-def fix_address(addr: str | None, prov: str | None = None, known=()) -> str | None:
+def fix_address(addr: str | None, prov=None, known=()) -> str | None:
     """Corrige el pueblo mal escrito/transcrito por el más parecido del INE. Si ya hay un pueblo correcto, no toca nada."""
     if not addr or municipio(addr, prov, known):
         return addr
+    provs = _prov_set(prov)
     knownf = {fold(k) for k in known}
     best = None
     for start, end, text, in_street in _candidates(addr):
-        hit = _lookup(text, prov, knownf, fuzzy=True)
+        hit = _lookup(text, provs, knownf, fuzzy=True)
         if not hit or hit[2] >= 1.0:
             continue
-        if in_street and not ((prov and hit[1] == prov) or fold(hit[0]) in knownf):
+        if in_street and not ((provs and hit[1] in provs) or fold(hit[0]) in knownf):
             continue
         if best is None or (hit[2], start) > (best[0], best[1]):
             best = (hit[2], start, end, hit[0])
@@ -185,7 +207,8 @@ def fix_address(addr: str | None, prov: str | None = None, known=()) -> str | No
 
 def remember(u: dict, addr: str | None) -> None:
     """Apunta el pueblo de una dirección en la lista del usuario (lo más reciente primero) para afinar el audio."""
-    t = municipio(addr, u.get("provincia"), u.get("lugares", []))
+    provs = u.get("provincias") or ([u["provincia"]] if u.get("provincia") else None)
+    t = municipio(addr, provs, u.get("lugares", []))
     if not t:
         return
     lug = [x for x in u.get("lugares", []) if fold(x) != fold(t[0])]

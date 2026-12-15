@@ -57,7 +57,11 @@ def handle(uid: str, msg: dict) -> list[dict]:
     if msg["type"] == "audio":
         try:
             from . import stt
-            text, lang = stt.transcribe_full(msg["path"], lugares=u.get("lugares"), prefer=_usual_lang(u))
+            hints = list(u.get("lugares") or [])
+            for ph in lugares.province_hints(_prov(u)):
+                if ph not in hints:
+                    hints.append(ph)
+            text, lang = stt.transcribe_full(msg["path"], lugares=hints, prefer=_usual_lang(u))
             hist = u.setdefault("idiomas_voz", {})  # en qué idioma suele dictar (desempata audios dudosos)
             hist[lang] = hist.get(lang, 0) + 1
         except Exception as e:
@@ -178,7 +182,10 @@ def _learn_home(u):
 def _prov(u):
     if "provincia" not in u:
         _learn_home(u)
-    return u.get("provincia")
+    provs = [p for p in (u.get("provincias") or []) if p in lugares.PROVINCIAS]
+    if u.get("provincia") and u["provincia"] not in provs:
+        provs.append(u["provincia"])
+    return provs or None
 
 
 def _finish_onboarding(u, first):

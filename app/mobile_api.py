@@ -177,6 +177,7 @@ def _state_payload(u: dict) -> dict[str, Any]:
         "doc_lang": u.get("doc_lang", "es"),
         "iva_defecto": u.get("iva_defecto", 21.0),
         "modulos": bool(u.get("modulos")),
+        "provincias": u.get("provincias") or ([u["provincia"]] if u.get("provincia") else []),
         "plan": {
             "status": plan.get("status", "trial"),
             "hasta": plan.get("hasta"),
@@ -219,6 +220,7 @@ class OnboardingPayload(BaseModel):
     email: str = ""
     iban: str = ""
     doc_lang: str = "es"
+    provincias: list[str] | None = None
 
 
 @router.post("/onboarding")
@@ -250,6 +252,8 @@ def onboarding(payload: OnboardingPayload):
             neg["iban"] = payload.iban.strip()
 
     u["doc_lang"] = "ca" if payload.doc_lang == "ca" else "es"
+    if payload.provincias is not None:
+        u["provincias"] = [p for p in payload.provincias if p in lugares.PROVINCIAS]
     u["state"] = "IDLE"
     u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
     u.setdefault("iva_defecto", 21.0)
@@ -516,6 +520,7 @@ class ProfileUpdatePayload(BaseModel):
     doc_lang: str | None = None
     iva_defecto: float | None = None
     modulos: bool | None = None
+    provincias: list[str] | None = None
 
 
 @router.put("/profile")
@@ -533,6 +538,8 @@ def update_profile(payload: ProfileUpdatePayload):
         u["iva_defecto"] = float(payload.iva_defecto)
     if payload.modulos is not None:
         u["modulos"] = bool(payload.modulos)
+    if payload.provincias is not None:
+        u["provincias"] = [p for p in payload.provincias if p in lugares.PROVINCIAS]
     engine._learn_home(u)
     store.save_user(u)
     return _state_payload(u)
