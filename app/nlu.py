@@ -730,11 +730,15 @@ def escrito(text: str) -> str:
     t = re.sub(r"^\s*([^\W\d_]{2,}(?:\s+[^\W\d_]{2,})?)\s*:\s*", lambda m: m.group(0) if fold(m.group(1)) in
                {"presupuesto", "pressupost", "factura", "cliente", "client", "obra", "trabajos", "treballs", "nota"}
                else f"para {m.group(1)}, ", t)
-    # "Pepa 3 habitacions..." -> nombre propio en mayúscula delante de una cifra, que no es un trabajo ni un lugar
+    # "Pepa 3 habitacions..." -> nombre propio en mayúscula delante de una cifra, que no es un trabajo ni un lugar ni un verbo de orden
+    _CMD_START = {"anade", "anadir", "agrega", "agregar", "pon", "poner", "suma", "sumar", "incluye", "incluir",
+                  "mete", "meter", "quita", "quitar", "cambia", "cambiar", "borra", "borrar", "elimina", "eliminar",
+                  "cobra", "cobrar", "afegix", "afegeix", "posa", "lleva", "treu", "factura", "presupuesto"}
     m = re.match(r"^\s*([A-ZÁÉÍÓÚÑÀÈÒÇ][a-záéíóúñàèòïüç]+)\s+(?=\d)", t)
     if m:
         nw = normalize(m.group(1))
-        if not (_match_partida(nw) or nw in vocab()["estancias"] or nw in _LEAD or nw in _EDGE):
+        fw = fold(m.group(1))
+        if not (_match_partida(nw) or nw in vocab()["estancias"] or nw in _LEAD or nw in _EDGE or fw in _CMD_START or nw in _CMD_START):
             t = f"para {m.group(1)}, " + t[m.end():]
     return t
 
