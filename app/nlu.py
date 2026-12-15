@@ -349,7 +349,7 @@ def _extract_client(raw: str) -> dict:
 
 
 def _extract_iva(t: str) -> float | None:
-    m = re.search(r"\biva\s*(?:del?\s+|al?\s+)?(\d{1,2})\b", t)
+    m = re.search(r"\biva\s*(?:del?\s+|al?\s+)?(\d{1,2})\b", t) or re.search(r"\b(\d{1,2})\s*(?:%|por ciento)\s+de\s+iva\b", t)
     return float(m.group(1)) if m and m.group(1) in ("0", "4", "10", "21") else None
 
 
@@ -361,14 +361,21 @@ _MONTHS = {
 }
 
 
+_DATE_RX_NUM = re.compile(
+    r"\b(?:(?:y\s+)?(?:a|con|de)?\s*(?:la\s+)?)?fecha\s+(?:es\s+)?(?:el\s+|del?\s+)?(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{2,4})\b",
+    re.I,
+)
+_DATE_RX_WORD = re.compile(
+    r"\b(?:(?:y\s+)?(?:a|con|de)?\s*(?:la\s+)?)?(?:fecha\s+(?:es\s+)?(?:el\s+|del?\s+)?)?(\d{1,2})\s+de\s+([a-z]+)(?:\s+(?:de|del)\s+(\d{4}))?\b",
+    re.I,
+)
+
+
 def _extract_fecha(raw: str) -> str | None:
-    """Extrae una fecha explícita ('a fecha del 3 del 12 de 2026', '03/12/2026', '3 de diciembre de 2026')."""
+    """Extrae una fecha explícita ('a fecha del 3 del 12 de 2026', 'la fecha es el 3 del 12 de 2026', '03/12/2026', '3 de diciembre de 2026')."""
     from datetime import date
     t = fold(raw)
-    # 1) "a fecha del 3 del 12 de 2026" o "3/12/2026" o "03-12-2026"
-    m = re.search(r"\b(?:(?:a|con|de)\s+)?fecha\s+(?:del?\s+)?(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{1,2})\s*(?:/|-|\s+del?\s+)\s*(\d{2,4})\b", t)
-    if not m:
-        m = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", t)
+    m = _DATE_RX_NUM.search(t) or re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", t)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
@@ -377,8 +384,7 @@ def _extract_fecha(raw: str) -> str | None:
             return date(y, mo, d).isoformat()
         except ValueError:
             return None
-    # 2) "3 de diciembre de 2026"
-    m = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)(?:\s+(?:de|del)\s+(\d{4}))?\b", t)
+    m = _DATE_RX_WORD.search(t)
     if m and m.group(2) in _MONTHS:
         d, mo = int(m.group(1)), _MONTHS[m.group(2)]
         y = int(m.group(3)) if m.group(3) else date.today().year
@@ -389,16 +395,26 @@ def _extract_fecha(raw: str) -> str | None:
     return None
 
 
+def _strip_fecha(t: str) -> str:
+    """Quita cláusulas de fecha para que 'la fecha es el 3 del 12 de 2026' nunca se confunda con una partida."""
+    t = _DATE_RX_NUM.sub(" ", t)
+    t = re.sub(r"\b\d{1,2}[/-]\d{1,2}[/-]20\d{2}\b", " ", t)
+    t = _DATE_RX_WORD.sub(lambda m: " " if m.group(2) in _MONTHS else m.group(0), t)
+    return t
+
+
 def _extract_lump_sum(raw: str, cli: dict) -> list[dict]:
     """Fallback para trabajos a precio cerrado / partida alzada sin medidas:
-    'por los trabajos de pintura realizados en el patio de luces según presupuesto. El precio es 495 euros'."""
-    t_norm = normalize(raw)
+    'por los trabajos de pintura realizados en el patio de luces según presupuesto. El precio es 495 (euros)'."""
+    t_norm = _strip_fecha(normalize(raw))
     # Quitar cláusulas de IVA para no confundir "10%" con un importe
-    t_no_iva = re.sub(r"\b(?:mas|con)?\s*(?:un\s+)?iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?", " ", t_norm)
+    t_no_iva = re.sub(r"\b(?:mas|con)?\s*(?:un\s+)?(?:\d{1,2}\s*(?:%|por ciento)\s+de\s+iva|iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?)", " ", t_norm)
     mp = re.search(
-        r"\b(?:el\s+)?(?:precio(?:\s+(?:de\s+los?\s+trabajos?|trabajos?|total))?\s*(?:es|son|de)?|"
-        r"importe(?:\s+(?:es|de))?|total(?:\s+(?:es|de))?|por\s+(?:un\s+(?:importe|total)\s+de)?|son|cuesta)\s+"
-        r"(\d+(?:\.\d+)?)\s*euros?\b",
+        r"\b(?:el\s+)?(?:precio(?:\s+(?:de\s+los?\s+trabajos?|trabajos?|total))?\s*(?:es|son|de)|"
+        r"importe(?:\s+(?:es|de))|total(?:\s+(?:es|de)))\s+(\d+(?:\.\d+)?)(?:\s*euros?)?\b",
+        t_no_iva,
+    ) or re.search(
+        r"\b(?:por\s+(?:un\s+(?:importe|total)\s+de)?|son|cuesta)\s+(\d+(?:\.\d+)?)\s*euros?\b",
         t_no_iva,
     ) or re.search(r"\b(\d+(?:\.\d+)?)\s*euros?\b", t_no_iva)
     if not mp:
@@ -718,8 +734,9 @@ def escrito(text: str) -> str:
 def parse_rules(text: str) -> dict:
     text = escrito(text)
     t = normalize(text)
-    # fuera dirección y códigos postales: "calle mayor 5, 46800 xativa" no son metros
+    # fuera dirección, códigos postales y fechas: "calle mayor 5" / "fecha es el 3 del 12 de 2026" no son metros
     t = _ADDR_NORM.sub(" ", t)
+    t = _strip_fecha(t)
     t = re.sub(r"\b[0-5]\d{4}\b", " ", t)
     t = _DIMS.sub(lambda m: f"{float(m.group(1)) * float(m.group(2)):g}", t)
     # "tres habitaciones de doce, o sea treinta y seis": la cuenta repetida no es otra medida
