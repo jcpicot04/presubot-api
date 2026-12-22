@@ -4,3 +4,4 @@ python-multipart
 httpx
 fpdf2
 openpyxl
+psycopg[binary]

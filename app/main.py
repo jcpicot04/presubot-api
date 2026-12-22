@@ -15,18 +15,18 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
-from . import config, engine, mobile_api, store, whatsapp
+from . import config, engine, mobile_api, publico, seguridad, store, whatsapp
 from .config import FILES, ROOT
 
 app = FastAPI(title="PresuBot")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # sin cookies: el acceso va en la cabecera Authorization
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.include_router(mobile_api.router)
+app.include_router(publico.router)
 _SAFE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
@@ -41,7 +41,7 @@ def _web(uid: str, msgs: list[dict]) -> list[dict]:
     out = []
     for m in msgs:
         if m["type"] == "document":
-            m = {**m, "url": f"/files/{uid}/{Path(m['path']).name}"}
+            m = {**m, "url": seguridad.firmar(f"/files/{uid}/{Path(m['path']).name}")}
             m.pop("path")
         out.append(m)
     return out
@@ -69,7 +69,16 @@ async def send(uid: str = Form(...), text: str = Form(""), button_id: str = Form
         msg = {"type": "button", "id": button_id, "title": button_title}
     else:
         msg = {"type": "text", "text": text}
-    return {"messages": _web(u, await run_in_threadpool(engine.handle, u, msg))}
+    try:
+        return {"messages": _web(u, await run_in_threadpool(engine.handle, u, msg))}
+    finally:
+        if file is not None:
+            path.unlink(missing_ok=True)  # el audio y la foto ya están procesados
+
+
+@app.get("/salud")
+def salud():
+    return {"ok": True, "datos": store.backend_name()}
 
 
 @app.get("/api/poll")
@@ -85,9 +94,11 @@ def reset(uid: str = Form(...)):
 
 
 @app.get("/files/{uid}/{name}")
-def files(uid: str, name: str):
+def files(uid: str, name: str, e: int = 0, s: str = ""):
+    if not seguridad.firma_ok(f"/files/{uid}/{name}", e, s):
+        raise HTTPException(403, "Enlace caducado")
     p = (FILES / uid / name).resolve()
-    if not str(p).startswith(str(FILES.resolve())) or not p.exists():
+    if not p.is_relative_to(FILES.resolve()) or not p.exists():
         raise HTTPException(404)
     return FileResponse(p, filename=name, content_disposition_type="inline")
 
@@ -99,26 +110,36 @@ _PAY = """<!doctype html><html lang=es><meta charset=utf-8><meta name=viewport c
 .c{max-width:420px;margin:auto;background:#fff;border-radius:16px;padding:24px;box-shadow:0 4px 20px #0001}
 h1{font-size:20px;margin:0 0 4px}.p{font-size:34px;font-weight:700;margin:16px 0}.b{display:block;width:100%;padding:14px;
 border:0;border-radius:10px;background:#111;color:#fff;font-size:17px;margin-top:10px}.n{font-size:13px;color:#667;margin-top:16px}
-</style><div class=c><h1>PresuBot · Plan mensual</h1><div>Presupuestos y facturas ilimitados por WhatsApp</div>
+</style><div class=c><h1>PresuBot · Plan mensual</h1><div>Presupuestos y facturas ilimitados</div>
 <div class=p>%PRICE% €<small style="font-size:15px;font-weight:400">/mes</small></div>
 <form method=post><button class=b>💳 Pagar (simulado)</button></form>
 <p class=n>⚠️ Página de <b>pago simulado</b> para la demo. En producción aquí va un Stripe Payment Link
 (tarjeta, Apple Pay, Google Pay) y, más adelante, Bizum.</p></div>"""
 
 
+def _pago_valido(uid: str, e: int, s: str) -> None:
+    """Solo en pruebas, y solo con el enlace que ha recibido ese pintor."""
+    if not config.PAGO_SIMULADO:
+        raise HTTPException(404)
+    if not seguridad.firma_ok(f"/pago/{uid}", e, s):
+        raise HTTPException(403, "Enlace caducado")
+
+
 @app.get("/pago/{uid}", response_class=HTMLResponse)
-def pago(uid: str):
+def pago(uid: str, e: int = 0, s: str = ""):
+    _pago_valido(uid, e, s)
     return _PAY.replace("%PRICE%", config.PRICE_EUR_MONTH)
 
 
 @app.post("/pago/{uid}", response_class=HTMLResponse)
-def pago_ok(uid: str):
+def pago_ok(uid: str, e: int = 0, s: str = ""):
+    _pago_valido(uid, e, s)
     if not store.get_user(uid).get("negocio"):
         raise HTTPException(404)
     engine.mark_paid(uid)
     return ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<body style='font-family:system-ui;text-align:center;padding:60px 16px'><h1>✅ Pago completado</h1>"
-            "<p>Vuelve al chat de WhatsApp.</p><script>setTimeout(()=>history.back(),1500)</script>")
+            "<p>Ya puedes volver a PresuBot.</p>")
 
 
 # ---------------------------------------------------------------- WhatsApp Cloud API

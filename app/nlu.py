@@ -159,7 +159,7 @@ def money(x: float) -> str:
     return f"{s} €"
 
 
-UNIT_LABEL = {"m2": "m²", "ml": "m", "ud": "ud", "h": "h", "global": "global"}
+UNIT_LABEL = {"m2": "m²", "ml": "m", "ud": "ud", "h": "h", "global": "global", "pa": "global"}
 
 _NUM = r"(\d+(?:\.\d+)?)"
 _STOP_NAME = {"el", "la", "los", "las", "un", "una", "que", "mi", "su", "pintar", "quitar", "hacer", "alisar",
@@ -245,6 +245,9 @@ def _parse_segment(seg: str) -> dict | None:
         item["unidad"] = item["unidad"] or p["unidad"]
     item["estancia"] = " y ".join(est) if est else None
     item["_tiene_clave"] = bool(_match_partida(seg))
+    alz = re.search(rf"\b{_ALZADA_O_PINTURA}\b\s*$|^(?:y\s+)?{_ALZADA_O_PINTURA}\b", seg.strip())
+    if alz and item["total"] is not None and not item["cantidad"]:
+        item["unidad"], item["cantidad"] = "pa", 1.0
     if item.pop("_suelto", False) and item["unidad"] in ("m2", "ml") and (item["cantidad"] or item["_tiene_clave"]):
         item["precio_unitario"], item["total"] = item["total"], None
     return item
@@ -284,7 +287,7 @@ def _extract_client(raw: str) -> dict:
               r"client)\.?\s+)?")
     trig = r"cliente|clienta|client|para|per a|per al|a nombre de|a nom de|de parte de|se llama|es diu|" \
            r"a(?=\s+(?:don|do[nñ]a|dona|se[nñ]or|se[nñ]ora|senyor|senyora|sr|sra)\b)"
-    for m in re.finditer(rf"\b(?:{trig})\s+{titles}([{L}]+(?:\s+[{L}]+){{0,3}})", t):
+    for m in re.finditer(rf"\b(?:{trig})\s+(?:(?:es|és)\s+)?{titles}([{L}]+(?:\s+[{L}]+){{0,3}})", t):
         words = []
         org = m.group(1).split()[0] in ("comunidad", "comunitat", "bar", "restaurante", "restaurant", "hotel", "colegio",
                                          "col·legi", "farmacia", "farmàcia", "taller", "asociacion", "asociación", "associació")
@@ -342,14 +345,67 @@ def _extract_client(raw: str) -> dict:
     m = re.search(r"\b(\d{8}[a-z]|[xyz]\d{7}[a-z]|[abcdefghjnpqrsuvw]\d{7}[0-9a-j])\b", t)
     if m:
         cli["nif"] = m.group(1).upper()
-    m = re.search(r"\b([679]\d{2}[ ]?\d{3}[ ]?\d{3})\b", t)
+    m = _TEL_RX.search(raw)
     if m:
-        cli["telefono"] = m.group(1).replace(" ", "")
+        cli["telefono"] = re.sub(r"\D", "", m.group("tel"))[-9:]
     return cli
 
 
+# "teléfono 612 34 56 78", "su móvil es el 612345678", "+34 612-345-678": 9 cifras que empiezan por 6, 7, 8 o 9
+_TEL_RX = re.compile(
+    r"(?:\b(?:y\s+|i\s+)?(?:(?:el|su|mi|la|seu|seua)\s+)*(?:tel[eéè]f(?:ono?)?|tel|tlfn?o?|tf|m[oóò][vb]il|whatsapp|wasap)\b\.?\s*"
+    r"(?:de\s+contacto\s*)?(?:es|és)?\s*(?:el\s+)?[:\s]*)?"
+    r"(?<![\d.,])(?P<tel>(?:(?:\+|00)34[\s.-]?)?[6-9](?:[\s.-]?\d){8})(?![\d]|[.,]\d|\s*(?:€|euros|m2|m²|metros))", re.I)
+_NIF_RX = re.compile(
+    r"(?:\b(?:con\s+|amb\s+|y\s+|i\s+)?(?:(?:el|su|la)\s+)*(?:nif|dni|cif|nie)\b\s*(?:es|és)?\s*(?:el\s+)?[:\s]*)?"
+    r"\b(?:\d{8}[\s-]?[a-z]|[xyz][\s-]?\d{7}[\s-]?[a-z]|[abcdefghjnpqrsuvw][\s-]?\d{7}[0-9a-j])\b", re.I)
+
+
+def _strip_contacto(text: str) -> str:
+    """Quita teléfono y NIF: identifican al cliente, no son metros."""
+    return _NIF_RX.sub(" ", _TEL_RX.sub(" ", text))
+
+
+# ---------------------------------------------------------------- descuento y anticipo
+
+_PCT = r"(?:%|(?:por|per)\s*(?:ciento|cent|100)\b)"
+_DTO = r"(?:descuento|descompte|rebaja(?:le|r)?|rebaixa(?:li)?|desconto)"
+_ANT = (r"(?:anticipo|adelanto|avance|bestreta|paga y senal|paga i senyal|senal|senyal|por adelantado|per avancat|"
+        r"a la firma|al empezar|al comenzar|al comencar|al aceptar|a cuenta)")
+_VAL = rf"(\d+(?:\.\d+)?)\s*({_PCT}|euros?)"
+_LINK = r"(?:\s+(?:de|del|un|una|el|d|la|en|como|com|per|por|hazle|ponle|fes li|es|son))*\s*"
+
+
+def _extract_condicion(t: str, kw: str) -> tuple[dict | None, str]:
+    """("10 % de descuento" | "descuento de 50 euros" | "sin descuento") -> ({"tipo","valor"} o None, texto sin eso).
+    tipo: "pct" | "eur" | "no" (quitarlo). Trabaja sobre texto normalizado."""
+    m = re.search(rf"\b(?:sin|sense|quita(?:le|r)?|lleva(?:li)?|elimina|borra)\s+(?:el\s+|la\s+|ningun\s+)?{kw}\b", t)
+    if m:
+        return {"tipo": "no", "valor": 0}, t[: m.start()] + " " + t[m.end():]
+    m = re.search(rf"\bla\s+(?:mitad|meitat)\s+(?:{_LINK})?{kw}\b|\b{kw}\s+(?:de\s+)?la\s+(?:mitad|meitat)\b", t)
+    if m:
+        return {"tipo": "pct", "valor": 50.0}, t[: m.start()] + " " + t[m.end():]
+    pre = r"(?:\b(?:y|con|amb|i|mas|menos|hazle|hacerle|haz|aplica(?:le)?|ponle|pon|pide(?:le)?|fes-?li|posa-?li|un|una|el|le hago|"\
+          r"hacemos|descuentale|quiero|que pague)\s+)*"
+    for rx in (rf"{pre}\b{_VAL}{_LINK}{kw}\b", rf"{pre}\b{kw}{_LINK}{_VAL}"):
+        m = re.search(rx, t)
+        if m:
+            tipo = "eur" if m.group(2).startswith("euro") else "pct"
+            val = float(m.group(1))
+            if tipo == "pct" and not 0 < val <= 100:
+                return None, t
+            return {"tipo": tipo, "valor": val}, t[: m.start()] + " " + t[m.end():]
+    return None, t
+
+
+def _condiciones(t: str) -> tuple[dict | None, dict | None, str]:
+    dto, t = _extract_condicion(t, _DTO)
+    ant, t = _extract_condicion(t, _ANT)
+    return dto, ant, t
+
+
 def _extract_iva(t: str) -> float | None:
-    m = re.search(r"\biva\s*(?:del?\s+|al?\s+)?(\d{1,2})\b", t) or re.search(r"\b(\d{1,2})\s*(?:%|por ciento)\s+de\s+iva\b", t)
+    m = re.search(r"\biva\s*(?:del?\s+|al?\s+)?(\d{1,2})\b", t) or re.search(r"\b(\d{1,2})\s*(?:%|por\s*(?:ciento|100))\s+(?:de\s+|d\s+)?iva\b", t)
     return float(m.group(1)) if m and m.group(1) in ("0", "4", "10", "21") else None
 
 
@@ -404,7 +460,7 @@ def _strip_fecha(t: str) -> str:
 
 
 _IVA_CLAUSE_RX = re.compile(
-    r"\b(?:(?:mas|con|y)\s+)?(?:un\s+)?(?:\d{1,2}\s*(?:%|por ciento)\s+(?:de\s+)?iva|iva\s*(?:del?\s+|al?\s+)?\d{1,2}\s*(?:%|por ciento)?)\b",
+    r"\b(?:(?:mas|con|y)\s+)?(?:un\s+)?(?:\d{1,2}\s*(?:%|por\s*(?:ciento|100))\s+(?:de\s+)?iva\b|iva\s*(?:del?\s+|al?\s+)?\d{1,2}\b\s*(?:%|por\s*(?:ciento|100))?)",
     re.I,
 )
 
@@ -532,7 +588,7 @@ _EDGE = {"y", "e", "i", "eta", "que", "de", "del", "a", "al", "el", "la", "los",
 # cualquier idioma (formas plegadas o ya normalizadas)
 _LEAD = set("""quiero queria quiere quieren necesito necesita necesitan hay tengo tienes tiene hace falta hacer haz pon
 ponme ponle apunta apuntame anota presupuesto factura para mira oye bueno pues vale venga entonces ahora aqui eso esto
-primero segundo otra otro cosa bien vull volem vol voldria necessite necessito necessita cal hi ha fer fes posa apunta
+anade anademe anadele agrega agregale incluye suma mete afegix afegeix primero segundo otra otro cosa bien vull volem vol voldria necessite necessito necessita cal hi ha fer fes posa apunta
 doncs be xe home quillo nano tio chacho acho mano illo eh ehm em este quero teño tes ten pois logo despois enton agora
 tamen behar dut nahi gero baita orain beraz eta ere bai ba""".split())
 # trozos de números compuestos que, sueltos, no se traducen ("hogeita hamar" = 30)
@@ -618,7 +674,8 @@ def _concept_from(toks: list, text: str, span: tuple[int, int] | None, cli: dict
         keep = keep[colon[-1] + 1:] or keep[: colon[-1]]
     # fuera muletillas del principio ("pues mira, vull treure..." -> "treure..."); lo demás, tal cual lo dijo
     while keep and (kind[keep[0]] == "p" or nw[keep[0]] in _EDGE or nw[keep[0]] in _LEAD
-                    or fold(toks[keep[0]][0]) in _LEAD):
+                    or fold(toks[keep[0]][0]) in _LEAD) and not re.match(
+                        r"(?:mano\s+de\s+obra|ma\s+d['’]obra)\b", fold(text[toks[keep[0]][1]:])):
         keep.pop(0)
     while keep and (kind[keep[-1]] == "p" and toks[keep[-1]][0] not in ")»”" or nw[keep[-1]] in _EDGE):
         keep.pop()
@@ -644,7 +701,7 @@ def _concept_from(toks: list, text: str, span: tuple[int, int] | None, cli: dict
         out = re.sub(re.escape(cli["direccion"]), "", out, flags=re.I).strip(" ,")
     while True:  # lo que quede colgando al principio tras quitar el cliente ("de pintar el salón")
         m = re.match(r"([^\W\d_]+)[\s,]+", out)
-        if not m or fold(m.group(1)) not in _EDGE | _LEAD:
+        if not m or fold(m.group(1)) not in _EDGE | _LEAD or re.match(r"mano\s+de\s+obra", fold(out)):
             break
         out = out[m.end():]
     return (out[:1].upper() + out[1:]) if out else None
@@ -727,6 +784,7 @@ def escrito(text: str) -> str:
     t = re.sub(r"\bx\s+(?=\d+(?:[.,]\d+)?\s*euros)", "por ", t, flags=re.I)  # "120m2 x 1500€"
     t = re.sub(r"^\s*x\s+a\s+", "para ", t, flags=re.I)  # "x a Julián" (= para)
     t = re.sub(r"\b[\w.]+\b", lambda m: _ABREV.get(m.group(0).lower(), m.group(0)) if not m.group(0)[0].isdigit() else m.group(0), t)
+    t = _alzadas(t)
     # "Rosa: 4 puertas..." / "toni: lacar..." -> el nombre del cliente va delante con dos puntos
     t = re.sub(r"^\s*([^\W\d_]{2,}(?:\s+[^\W\d_]{2,})?)\s*:\s*", lambda m: m.group(0) if fold(m.group(1)) in
                {"presupuesto", "pressupost", "factura", "cliente", "client", "obra", "trabajos", "treballs", "nota"}
@@ -744,10 +802,36 @@ def escrito(text: str) -> str:
     return t
 
 
+# lo que se apunta por un importe y no por metros ("50 de pintura y 300 de mano de obra")
+_ALZADA = (r"(?:mano\s+de\s+obra|m[aà]\s+d['’]obra|materiales?|materials?|desplazamientos?|despla[cç]aments?|andamios?|bastides?|"
+           r"dietas?|transporte|transport|protecci[oó]n(?:es)?|limpieza final)")
+_ALZADA_O_PINTURA = _ALZADA[:-1] + r"|pinturas?)"
+
+
+def _alzadas(t: str) -> str:
+    """"300 de mano de obra", "mano de obra 300" -> "mano de obra por 300 euros" (importe, no metros)."""
+    n = r"(?P<n>\d[\d.,]*\d|\d|[^\W\d_]+(?:\s+(?:y|i)\s+[^\W\d_]+)?)"
+
+    def before(m):
+        num, pre = m.group("n"), ""
+        if not re.fullmatch(r"\d+(?:\.\d+)?", normalize(num)) and re.search(r"\s(?:y|i)\s", num):
+            pre, sep, num = re.split(r"(\s(?:y|i)\s)", num, maxsplit=1)  # "...obra y cincuenta de materiales"
+            pre += sep
+        return f"{pre}{m.group('x')} por {num} euros" if re.fullmatch(r"\d+(?:\.\d+)?", normalize(num)) else m.group(0)
+
+    t = re.sub(rf"\b{n}\s+(?:euros|eur)\s+(?:de|en|per a|para)\s+(?:la\s+)?(?P<x>{_ALZADA_O_PINTURA})\b(?!\s+(?:de|del|a|en)\s)", before, t, flags=re.I)
+    t = re.sub(rf"\b{n}\s+(?:de|en)\s+(?:la\s+)?(?P<x>{_ALZADA})\b", before, t, flags=re.I)
+    return re.sub(rf"\b(?P<x>{_ALZADA_O_PINTURA})\s*[:=]?\s+(?P<n>\d[\d.,]*\d|\d)(?:\s*(?:euros|eur)\b)?"
+                  r"(?!\s*(?:€|m2|m²|ml|m\b|metros?|metres?|uds?|unidades|%|horas?|hores|h\b|por\b|x\s*\d))", before, t, flags=re.I)
+
+
 def parse_rules(text: str) -> dict:
     text = escrito(text)
+    cli_full = _extract_client(text)
+    text = _strip_contacto(text)
     t = normalize(text)
     iva = _extract_iva(t)
+    dto, ant, t = _condiciones(t)
     # fuera dirección, códigos postales, fechas e IVA: "10% de IVA" o "fecha 3 del 12" no son m²
     t = _ADDR_NORM.sub(" ", t)
     t = _strip_fecha(t)
@@ -761,7 +845,7 @@ def parse_rules(text: str) -> dict:
     pending_ctx, ctx_span = "", None
     toks, norm = _raw_tokens(text)
     cursor = 0
-    cli = _extract_client(text)
+    cli = cli_full
     segs = [s for s in (_drop_negated(x) for x in _split(t)) if s]
     # "los techos del salon, 30 metros": trabajo sin medida + medida sin trabajo -> un solo segmento
     merged, i = [], 0
@@ -893,7 +977,8 @@ def parse_rules(text: str) -> dict:
         lump = _extract_lump_sum(text, cli)
         if lump:
             items = lump
-    return {"cliente": cli, "partidas": items, "iva": iva, "fecha": _extract_fecha(text),
+    return {"cliente": cli, "partidas": items, "iva": iva, "descuento": dto if dto and dto["tipo"] != "no" else None,
+            "anticipo": ant if ant and ant["tipo"] != "no" else None, "fecha": _extract_fecha(text),
             "notas": None, "_texto": text, "_motor": "reglas"}
 
 
@@ -988,6 +1073,12 @@ def correct_rules(draft: dict, text: str) -> dict:
     iva = _extract_iva(t)
     if iva is not None:
         d["iva"] = iva
+    dto, ant, resto = _condiciones(normalize(_strip_contacto(text)))
+    for k, v in (("descuento", dto), ("anticipo", ant)):
+        if v:
+            d[k] = None if v["tipo"] == "no" else v
+    if (dto or ant) and not re.search(r"\d", _strip_iva(resto)):
+        return d  # "hazle un 10 % de descuento": nada más que cambiar
     # "la 2 ponla como rascar paredes", "lo del gotelé llámalo «rascar gotelé»": el nombre lo decide él
     m = re.search(r"\b(?:p[oó]n(?:lo|la|le)|ll[aá]ma(?:lo|la|le)|c[aá]mbia(?:lo|la|le) (?:por|a)|que (?:ponga|diga|pose)|"
                   r"posa-(?:ho|li)|posa'?l|digues-li|anomena-(?:ho|la|lo))\s+(?:como\s+|com\s+|per\s+)?[«\"'“]?(.+?)[»\"'”]?\s*[.!]?$",
@@ -1006,7 +1097,8 @@ def correct_rules(draft: dict, text: str) -> dict:
     # anclado al inicio: el valenciano "lleva" (= quita) se traduce a "quita", pero "el salón lleva gotelé" no es borrar
     m = re.search(r"^(?:(?:y|oye|vale|pues|ahora|bueno|mira) )?(?:quita|quitame|quitar|elimina|borra|sobra|fuera)\s+"
                   r"(?:la partida de |lo de |el |la |los |las )?(.+)", t)
-    if m:
+    # "quitar gotelé, 20 metros a 9": con medida o precio es un trabajo, no una orden de borrar
+    if m and not re.search(rf"\bquitar\b.*{_NUM}\s*(?:m2|ml|m|metros|euros|€|horas?|h)\b", t):
         target = m.group(1)
         p = _match_partida(target)
         est = _estancias(target)
@@ -1037,8 +1129,22 @@ def correct_rules(draft: dict, text: str) -> dict:
         if v:
             d["cliente"][k] = v
     new = parse_rules(text)["partidas"] if text.strip() else []
+    # "añade 2 puertas a 50": es un trabajo MÁS; no cambia las puertas que ya había
+    anade = bool(re.search(r"^(?:(?:y|oye|vale|pues|ahora|bueno|mira|tambien) )*(?:anad\w*|agreg\w*|suma\w*|mete\w*|incluy\w*|"
+                           r"afeg\w*|apunta\w*|(?:pon|ponle|posa|ponme) (?:tambien|ademas|mas|otr[oa]s?)|otr[oa]s?)\b", t))
+    mas = re.search(rf"^(?:\w+ )?(?:anad|agreg|sum|afeg)\w* {_NUM}\s*(?:m2|ml|metros)\s+(?:mas\s+)?(?:a|al|en)\s+(.+)$", t)
+    if mas:  # "añade 10 metros al salón": suma a lo que ya está
+        p, est = _match_partida(mas.group(2)), _estancias(mas.group(2))
+        it = next((x for x in d["partidas"] if (p and x.get("partida_id") == p["id"] or est and
+                   fold(est[0]) in fold(f"{x.get('estancia') or ''} {x.get('concepto') or ''}"))), None)
+        if it and it.get("cantidad"):
+            it["cantidad"], it["total"] = float(it["cantidad"]) + _num(mas.group(1)), None
+            return d
     for n in new:
         target = None
+        if anade:
+            d["partidas"].append(n)
+            continue
         for it in d["partidas"]:
             same_est = n.get("estancia") and fold(n["estancia"]) == fold(it.get("estancia") or "")
             if (n["partida_id"] == it.get("partida_id") and (same_est or not n.get("estancia"))) or \
@@ -1110,6 +1216,8 @@ def finalize(d: dict, tarifas: dict, iva_defecto: float) -> dict:
         if not it.get("concepto"):
             continue
         if it.get("total") is not None and not it.get("precio_unitario"):
+            if it.get("cantidad") is None and it["unidad"] in ("m2", "ml", "h"):
+                it["unidad"] = "pa"  # "pintar el piso entero 1800 euros": precio cerrado, no 1 m²
             q = it.get("cantidad") or 1
             it["cantidad"] = q
             it["precio_unitario"] = round(float(it["total"]) / q, 2)
@@ -1132,12 +1240,20 @@ def finalize(d: dict, tarifas: dict, iva_defecto: float) -> dict:
     d["partidas"] = out
     if d.get("iva") is None:
         d["iva"] = iva_defecto
-    base = round(sum(it.get("importe") or 0 for it in out), 2)
+    bruto = round(sum(it.get("importe") or 0 for it in out), 2)
+    dto = d.get("descuento") or None
+    d["bruto"] = bruto
+    d["cuota_descuento"] = 0.0 if not dto else round(
+        min(bruto, bruto * dto["valor"] / 100 if dto["tipo"] == "pct" else dto["valor"]), 2)
+    base = round(bruto - d["cuota_descuento"], 2)
     d["base"] = base
     d["cuota_iva"] = round(base * d["iva"] / 100, 2)
     d["retencion"] = d.get("retencion") or 0
     d["cuota_retencion"] = round(base * d["retencion"] / 100, 2)
     d["total"] = round(base + d["cuota_iva"] - d["cuota_retencion"], 2)
+    ant = d.get("anticipo") or None
+    d["importe_anticipo"] = 0.0 if not ant else round(
+        min(d["total"], d["total"] * ant["valor"] / 100 if ant["tipo"] == "pct" else ant["valor"]), 2)
     return d
 
 

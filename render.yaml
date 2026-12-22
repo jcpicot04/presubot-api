@@ -10,14 +10,18 @@ services:
       - key: PYTHONIOENCODING
         value: utf-8
       - key: LLM_ENABLED
-        value: off
+        value: "off"
       - key: LLM_MODE
-        value: off
+        value: "off"
       - key: STT_BACKEND
         value: cloudflare
+      - key: PAGO_SIMULADO
+        value: "off"
       - key: CALLEJERO
-        value: on
+        value: "on"
       - key: CF_ACCOUNT_ID
         sync: false
       - key: CF_API_TOKEN
+        sync: false
+      - key: DATABASE_URL
         sync: false

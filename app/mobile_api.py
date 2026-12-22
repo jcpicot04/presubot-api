@@ -1,633 +1,851 @@
-"""API JSON estructurada para la app móvil React Native (Expo).
+"""API JSON de la app móvil (Expo).
 
-Reutiliza al 100 % el motor conversacional (engine), NLU, STT, store y docs_gen
-existentes, añadiendo edición táctil de borradores, métricas del mes y gestión
-directa de documentos, tarifas y perfil.
+Acceso: cabeceras `X-Uid` y `Authorization: Bearer <token>`. El token se consigue en /registro (móvil nuevo) o en
+/recuperar (con el código para cambiar de móvil). PDF, Excel y fotos se sirven con enlaces firmados que caducan.
+
+Los errores previstos llegan como {"detail": {"codigo": ..., "mensaje": ...}} en el idioma del pintor.
 """
 from __future__ import annotations
 
 import base64
-import shutil
+import re
+import secrets
 import time
 import uuid
-from datetime import date, datetime
-from pathlib import Path
+from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
-from . import config, docs_gen, engine, lugares, nlu, store
+from . import config, docs_gen, documentos, engine, lugares, nlu, seguridad, store
 from .config import FILES
 
 router = APIRouter(prefix="/api/mobile", tags=["mobile"])
+MAX_AUDIO, MAX_IMAGEN, MAX_FOTOS = 15 * 1024 * 1024, 8 * 1024 * 1024, 8
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+UNIDADES = {"m2", "ml", "ud", "h", "pa"}
+TODOS = 5000
+
+
+# ---------------------------------------------------------------- acceso
+
+
+def _error(status: int, codigo: str, mensaje: str, **extra) -> HTTPException:
+    return HTTPException(status, {"codigo": codigo, "mensaje": mensaje, **extra})
+
+
+def _falla(u: dict, e: documentos.Error, status: int = 409) -> HTTPException:
+    return _error(status, e.codigo, engine._t(u, e.es, e.ca), **e.extra)
 
 
 def _muid(uid: str) -> str:
-    clean = "".join(c for c in uid if c.isalnum() or c in "_-")[:64]
-    if len(clean) < 3:
-        raise HTTPException(400, "uid inválido")
-    return "app_" + clean
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", uid or ""):
+        raise _error(400, "uid", "Identificador inválido.")
+    return "app_" + uid
 
 
-def _file_url(u_id: str, path: Path) -> str:
-    return f"/files/{u_id}/{path.name}"
+def _sin_acceso() -> HTTPException:
+    return _error(401, "sin_acceso", "Este móvil no tiene acceso a esa cuenta.")
 
 
-def _serialize_prices(u: dict) -> list[dict[str, Any]]:
-    t = u.get("tarifas", {})
-    names = u.get("tarifas_nombres", {})
+def usuario(x_uid: str = Header(""), authorization: str = Header("")) -> str:
+    uid = _muid(x_uid)
+    if not seguridad.token_valido(store.get_user(uid), authorization.removeprefix("Bearer ").strip()):
+        raise _sin_acceso()
+    return uid
+
+
+def _b64(txt: str, maximo: int, que: str) -> bytes:
+    if len(txt) > maximo * 4 // 3 + 8:
+        raise _error(413, "grande", f"{que}: demasiado grande.")
+    try:
+        return base64.b64decode(txt, validate=True)
+    except ValueError as e:
+        raise _error(400, "fichero", f"{que}: no se ha podido leer.") from e
+
+
+# ---------------------------------------------------------------- lo que ve la app
+
+
+def _precios(u: dict) -> list[dict[str, Any]]:
+    t, names = u.get("tarifas", {}), u.get("tarifas_nombres", {})
     cat = {p["id"]: p for p in nlu.vocab()["partidas"]}
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    items: list[dict] = []
+    seen, pids = set(), set()
+
+    def add(k, nombre, un, v):
+        items.append({"key": k, "nombre": nombre, "unidad": un, "unidad_label": nlu.UNIT_LABEL.get(un, un), "precio": v})
+
     for k, v in t.items():
-        if k.startswith("c:"):
-            nm = names.get(k, {"n": k[2:].capitalize(), "u": "m2"})
-            fold = nlu.fold(nm["n"])
-            if fold not in seen:
-                seen.add(fold)
-                items.append({
-                    "key": k,
-                    "nombre": nm["n"],
-                    "unidad": nm.get("u", "m2"),
-                    "unidad_label": nlu.UNIT_LABEL.get(nm.get("u", "m2"), nm.get("u", "m2")),
-                    "precio": v,
-                })
-    named_pids = {
-        (nlu._match_partida(nlu.normalize(names[k]["n"])) or {}).get("id")
-        for k in t if k.startswith("c:") and k in names
-    }
-    for k, v in t.items():
-        if k in cat and k not in named_pids:
-            nombre = "Pintura general" if cat[k].get("generica") else cat[k]["nombre"]
-            items.append({
-                "key": k,
-                "nombre": nombre,
-                "unidad": cat[k]["unidad"],
-                "unidad_label": nlu.UNIT_LABEL.get(cat[k]["unidad"], cat[k]["unidad"]),
-                "precio": v,
-            })
-    return items
+        if not k.startswith("c:"):
+            continue
+        nm = names.get(k, {"n": k[2:].capitalize(), "u": "m2"})
+        pids.add((nlu._match_partida(nlu.normalize(nm["n"])) or {}).get("id"))
+        if nlu.fold(nm["n"]) not in seen:
+            seen.add(nlu.fold(nm["n"]))
+            add(k, nm["n"], nm.get("u") or "m2", v)
+    for k, v in t.items():  # guardados solo por tipo de trabajo
+        if k in cat and k not in pids:
+            add(k, "Pintura general" if cat[k].get("generica") else cat[k]["nombre"], cat[k]["unidad"], v)
+    return sorted(items, key=lambda x: nlu.fold(x["nombre"]))
 
 
-def _serialize_doc(u_id: str, doc: dict) -> dict[str, Any]:
-    return {
-        "id": doc.get("id"),
-        "tipo": doc.get("tipo", "presupuesto"),
-        "numero": doc.get("numero", ""),
-        "fecha": doc.get("fecha", ""),
-        "origen": doc.get("origen"),
-        "cliente": doc.get("cliente", {}),
-        "partidas": doc.get("partidas", []),
-        "base": doc.get("base", 0),
-        "iva": doc.get("iva", 21),
-        "cuota_iva": doc.get("cuota_iva", 0),
-        "retencion": doc.get("retencion", 0),
-        "cuota_retencion": doc.get("cuota_retencion", 0),
-        "total": doc.get("total", 0),
-        "notas": doc.get("notas", ""),
-        "pdf_url": f"/api/mobile/docs/{doc['id']}/pdf?uid={u_id.removeprefix('app_')}" if doc.get("id") else None,
-        "xlsx_url": f"/api/mobile/docs/{doc['id']}/xlsx?uid={u_id.removeprefix('app_')}" if doc.get("id") else None,
-    }
+_CAMPOS_DOC = ("id", "tipo", "numero", "fecha", "origen", "cliente", "partidas", "bruto", "descuento", "cuota_descuento", "base",
+               "iva", "cuota_iva", "retencion", "cuota_retencion", "total", "anticipo", "importe_anticipo", "notas", "version",
+               "rectifica", "sustituido_por", "factura", "enviado_en", "visto_en", "respondido_en", "respondido_por", "comentario",
+               "cobrado_en", "ya_cobrado", "anticipo_cobrado", "recordado_en", "idioma")
 
 
-def _serialize_draft(draft: dict | None) -> dict[str, Any] | None:
-    if not draft:
+def _doc(uid: str, d: dict) -> dict[str, Any]:
+    ruta = f"/api/mobile/docs/{d['id']}"
+    return {**{k: d.get(k) for k in _CAMPOS_DOC},
+            "partidas": [{**x, "unidad_label": nlu.UNIT_LABEL.get(x.get("unidad"), x.get("unidad"))} for x in d.get("partidas", [])],
+            "estado": documentos.estado(d), "aviso": bool(d.get("aviso")),
+            "pdf_url": seguridad.firmar(f"{ruta}/pdf/{uid}"), "xlsx_url": seguridad.firmar(f"{ruta}/xlsx/{uid}"),
+            "fichero": docs_gen.filename(d, "pdf")[:-4],
+            "enlace": f"/p/{d['token']}" if d.get("token") and d["tipo"] == "presupuesto" else None,
+            "fotos": [{"id": f, "url": seguridad.firmar(f"/api/mobile/ficheros/{uid}/{f}")} for f in d.get("fotos", [])]}
+
+
+def _pregunta(u: dict) -> dict | None:
+    """Lo que falta para poder generar el documento, para resaltarlo en la ficha."""
+    d = u.get("draft")
+    falt = engine._missing(u) if d else []
+    if not falt:
         return None
-    partidas = []
-    for i, it in enumerate(draft.get("partidas", [])):
-        partidas.append({
-            "index": i,
-            "concepto": it.get("concepto", ""),
-            "estancia": nlu.estancia_extra(it) or "",
-            "cantidad": it.get("cantidad"),
-            "unidad": it.get("unidad", "m2"),
-            "unidad_label": nlu.UNIT_LABEL.get(it.get("unidad", "m2"), it.get("unidad", "m2")),
-            "precio_unitario": it.get("precio_unitario"),
-            "importe": it.get("importe"),
-            "precio_guardado": bool(it.get("_precio_guardado")),
-            "falta_cantidad": bool(it.get("_falta_cantidad")),
-        })
+    idx, campo = [int(x.split(":")[1]) for x in falt if x.startswith("precio:")], falt[0]
+    grupos = []
+    if idx and not campo.startswith(("cliente.nombre", "partidas")):
+        campo = "precios"
+        for g in engine._price_groups(d, idx):
+            un = d["partidas"][g[0]]["unidad"]
+            grupos.append({"indices": g, "concepto": d["partidas"][g[0]]["concepto"], "unidad_label": nlu.UNIT_LABEL.get(un, un)})
+    return {"campo": campo, "faltan": falt, "grupos": grupos}
+
+
+def _borrador(u: dict) -> dict[str, Any] | None:
+    d = u.get("draft")
+    if not d:
+        return None
+    viejo = store.get_doc(u["id"], d["_sustituye"]) if d.get("_sustituye") else None
+    lineas = [{
+        "index": i, "concepto": it.get("concepto") or "", "estancia": nlu.estancia_extra(it) or "", "cantidad": it.get("cantidad"),
+        "unidad": it.get("unidad") or "ud", "unidad_label": nlu.UNIT_LABEL.get(it.get("unidad"), it.get("unidad")),
+        "precio_unitario": it.get("precio_unitario"), "importe": it.get("importe"),
+        "precio_guardado": bool(it.get("_precio_guardado")), "falta_cantidad": bool(it.get("_falta_cantidad")),
+    } for i, it in enumerate(d.get("partidas", []))]
     return {
-        "tipo": draft.get("tipo", "presupuesto"),
-        "origen": draft.get("origen"),
-        "cliente": draft.get("cliente", {}),
-        "dir_original": draft.get("_dir_original"),
-        "partidas": partidas,
-        "base": draft.get("base", 0),
-        "iva": draft.get("iva", 21),
-        "cuota_iva": draft.get("cuota_iva", 0),
-        "retencion": draft.get("retencion", 0),
-        "cuota_retencion": draft.get("cuota_retencion", 0),
-        "total": draft.get("total", 0),
-        "notas": draft.get("notas", ""),
+        "tipo": d.get("tipo", "presupuesto"), "origen": d.get("origen"), "cliente": d.get("cliente", {}),
+        "cliente_conocido": bool(d.get("_cliente_conocido")), "dir_original": d.get("_dir_original"),
+        "corrige": viejo["numero"] if viejo else None, "rectificativa": bool(viejo and viejo["tipo"] == "factura"),
+        "fecha": d.get("fecha"), "partidas": lineas,
+        **{k: d.get(k) or 0 for k in ("bruto", "cuota_descuento", "base", "iva", "cuota_iva", "retencion", "cuota_retencion",
+                                      "total", "importe_anticipo")},
+        "descuento": d.get("descuento"), "anticipo": d.get("anticipo"), "notas": d.get("notas") or "",
     }
 
 
-def _monthly_stats(docs: list[dict]) -> dict[str, Any]:
-    today = date.today()
-    ym = f"{today.year}-{today.month:02d}"
-    month_docs = [d for d in docs if str(d.get("fecha", "")).startswith(ym)]
-    total_presupuestos = sum(float(d.get("total") or 0) for d in month_docs if d.get("tipo") == "presupuesto")
-    total_facturas = sum(float(d.get("total") or 0) for d in month_docs if d.get("tipo") == "factura")
-    count_presupuestos = sum(1 for d in month_docs if d.get("tipo") == "presupuesto")
-    count_facturas = sum(1 for d in month_docs if d.get("tipo") == "factura")
-
-    # Serie de los últimos 7 días (L..D) para la gráfica del dashboard
-    day_labels = ["L", "M", "X", "J", "V", "S", "D"]
-    by_day = [0.0] * 7
-    for d in docs:
-        try:
-            dt = datetime.strptime(d.get("fecha", ""), "%Y-%m-%d").date()
-            delta = (today - dt).days
-            if 0 <= delta < 7:
-                by_day[dt.weekday()] += float(d.get("total") or 0)
-        except ValueError:
-            pass
-    series = [{"label": day_labels[i], "value": round(by_day[i], 2), "is_today": i == today.weekday()} for i in range(7)]
-
-    return {
-        "month_total": round(total_presupuestos + total_facturas, 2),
-        "presupuestos_total": round(total_presupuestos, 2),
-        "facturas_total": round(total_facturas, 2),
-        "presupuestos_count": count_presupuestos,
-        "facturas_count": count_facturas,
-        "total_docs": len(docs),
-        "series": series,
-    }
-
-
-def _state_payload(u: dict) -> dict[str, Any]:
-    u_id = u["id"]
-    docs = store.list_docs(u_id, 50)
-    neg = dict(u.get("negocio") or {})
-    if neg.get("logo"):
-        lp = Path(neg["logo"])
-        neg["logo_url"] = _file_url(u_id, lp) if lp.exists() else None
-    else:
-        neg["logo_url"] = None
-
-    plan = u.get("plan") or {}
-    return {
-        "uid": u_id.removeprefix("app_"),
-        "state": u.get("state", "NEW"),
-        "onboarded": bool(u.get("negocio", {}).get("nombre")) and not str(u.get("state", "")).startswith("ONB_") and u.get("state") != "NEW",
-        "negocio": neg,
-        "doc_lang": u.get("doc_lang", "es"),
-        "iva_defecto": u.get("iva_defecto", 21.0),
-        "modulos": bool(u.get("modulos")),
-        "provincias": u.get("provincias") or ([u["provincia"]] if u.get("provincia") else []),
-        "plan": {
-            "status": plan.get("status", "trial"),
-            "hasta": plan.get("hasta"),
-            "price_eur": config.PRICE_EUR_MONTH,
-        },
-        "ask": u.get("ask"),
-        "draft": _serialize_draft(u.get("draft")),
-        "stats": _monthly_stats(docs),
-        "recent_docs": [_serialize_doc(u_id, d) for d in docs[:10]],
-        "prices": _serialize_prices(u),
-    }
-
-
-def _format_messages(u_id: str, msgs: list[dict]) -> list[dict]:
-    out = []
-    for m in msgs:
-        if m["type"] == "document":
-            m = {**m, "url": _file_url(u_id, Path(m["path"]))}
-            m.pop("path", None)
-        out.append(m)
+def _contadores(u: dict) -> dict[str, int]:
+    """El móvil los guarda: si el servidor perdiera los datos, la numeración no volvería a empezar."""
+    anio, out = date.today().year, {}
+    for tipo, p in store.PREFIJOS.items():
+        k = f"{p}-{anio}"
+        out[k] = int(store.next_number(u["id"], tipo, int(u.get("num_min", {}).get(k, 0))).rsplit("-", 1)[1]) - 1
     return out
 
 
-# ---------------------------------------------------------------- Endpoints
+def _estado(u: dict) -> dict[str, Any]:
+    uid, docs = u["id"], store.list_docs(u["id"], TODOS)
+    neg = {k: v for k, v in (u.get("negocio") or {}).items() if k not in ("logo", "logo_id")}
+    lid = (u.get("negocio") or {}).get("logo_id")
+    neg["logo_url"] = seguridad.firmar(f"/api/mobile/ficheros/{uid}/{lid}") if lid else None
+    plan = u.get("plan") or {}
+    return {
+        "uid": uid.removeprefix("app_"), "onboarded": bool(neg.get("nombre")), "negocio": neg,
+        "doc_lang": u.get("doc_lang", "es"), "idioma_app": u.get("idioma_app", "es"), "iva_defecto": u.get("iva_defecto", 21.0),
+        "modulos": bool(u.get("modulos")),
+        "provincias": u.get("provincias") or ([u["provincia"]] if u.get("provincia") else []),
+        "plan": {"status": plan.get("status", "trial"), "hasta": plan.get("hasta"), "price_eur": config.PRICE_EUR_MONTH,
+                 "caducado": bool(plan) and plan.get("status") != "activo" and time.time() > plan.get("hasta", 0)},
+        "codigo_creado": bool(u.get("codigo_huella")),
+        "draft": _borrador(u), "pregunta": _pregunta(u),
+        "borradores": [{"id": b["id"], "tipo": b["draft"].get("tipo", "presupuesto"), "total": b["draft"].get("total", 0),
+                        "cliente": (b["draft"].get("cliente") or {}).get("nombre"), "trabajos": len(b["draft"]["partidas"])}
+                       for b in reversed(u.get("aparcados", []))],
+        "stats": documentos.cifras(docs), "tareas": documentos.tareas(docs),
+        "recent_docs": [_doc(uid, d) for d in docs if documentos.activo(d)][:5], "prices": _precios(u),
+        "contadores": _contadores(u),
+    }
+
+
+def _mensajes(msgs: list[dict]) -> list[dict]:
+    """Lo que la ficha no enseña ya por sí sola: avisos y dudas (sin el eco del audio ni el resumen)."""
+    return [{"type": m["type"], "text": m.get("text", "").replace("*", ""), "buttons": m.get("buttons", [])} for m in msgs
+            if m["type"] != "document" and not m.get("text", "").startswith(("🎙️ He entendido", "📋"))]
+
+
+# ---------------------------------------------------------------- alta y cuenta
+
+
+class Registro(BaseModel):
+    uid: str | None = None
+    token: str | None = Field(None, min_length=32, max_length=128)
+
+
+def _ip(r: Request) -> str:
+    return r.client.host if r.client else ""
+
+
+@router.post("/registro")
+def registro(p: Registro, request: Request):
+    """Móvil nuevo -> cuenta nueva. Un móvil de antes de los tokens (uid sin token) reclama su cuenta una sola vez."""
+    if seguridad.frenar("reg:" + _ip(request), 60):
+        raise _error(429, "frenado", "Demasiados intentos. Espera unos minutos.")
+    uid = _muid(p.uid) if p.uid else "app_u_" + secrets.token_hex(12)
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        if u.get("tokens"):
+            if not (p.token and seguridad.token_valido(u, p.token)):
+                raise _sin_acceso()
+            token = p.token
+        else:
+            token = seguridad.nuevo_token(u, p.token)
+            store.save_user(u)
+    return {"uid": uid.removeprefix("app_"), "token": token}
+
+
+class Codigo(BaseModel):
+    codigo: str
+
+
+@router.post("/recuperar")
+def recuperar(p: Codigo, request: Request):
+    if seguridad.frenar("rec:" + _ip(request)):
+        raise _error(429, "frenado", "Demasiados intentos. Espera unos minutos.")
+    uid = seguridad.usuario_por_codigo(p.codigo)
+    if not uid:
+        raise _error(404, "codigo", "Ese código no es correcto. Revisa las letras.")
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        token = seguridad.nuevo_token(u)
+        store.save_user(u)
+    return {"uid": uid.removeprefix("app_"), "token": token}
+
+
+@router.post("/codigo")
+def crear_codigo(uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        codigo = seguridad.nuevo_codigo(u)
+        store.save_user(u)
+    return {"codigo": codigo, "state": _estado(u)}
 
 
 @router.get("/state")
-def get_state(uid: str):
-    u = store.get_user(_muid(uid))
-    return _state_payload(u)
+def get_state(uid: str = Depends(usuario)):
+    return _estado(store.get_user(uid))
 
 
-class OnboardingPayload(BaseModel):
-    uid: str
+class Perfil(BaseModel):
     demo: bool = False
-    nombre: str = ""
-    nif: str = ""
-    direccion: str = ""
-    telefono: str = ""
-    email: str = ""
-    iban: str = ""
-    doc_lang: str = "es"
-    provincias: list[str] | None = None
-
-
-@router.post("/onboarding")
-def onboarding(payload: OnboardingPayload):
-    u = store.get_user(_muid(payload.uid))
-    neg = u.setdefault("negocio", {})
-    if payload.demo:
-        neg.update(
-            nombre="Pinturas y Decoración Paco",
-            nif="12345678Z",
-            direccion="C/ Real 10, 46800 Xàtiva (València)",
-            telefono="600 000 000",
-            email="pinturaspaco@ejemplo.es",
-            iban="ES00 0000 0000 0000 0000 0000",
-        )
-    else:
-        if not payload.nombre.strip():
-            raise HTTPException(400, "El nombre del negocio es obligatorio")
-        neg["nombre"] = payload.nombre.strip()
-        if payload.nif.strip():
-            neg["nif"] = payload.nif.strip().upper()
-        if payload.direccion.strip():
-            neg["direccion"] = lugares.fix_address(payload.direccion.strip(), lugares.provincia(payload.direccion))
-        if payload.telefono.strip():
-            neg["telefono"] = payload.telefono.strip()
-        if payload.email.strip():
-            neg["email"] = payload.email.strip()
-        if payload.iban.strip():
-            neg["iban"] = payload.iban.strip()
-
-    u["doc_lang"] = "ca" if payload.doc_lang == "ca" else "es"
-    if payload.provincias is not None:
-        u["provincias"] = [p for p in payload.provincias if p in lugares.PROVINCIAS]
-    u["state"] = "IDLE"
-    u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
-    u.setdefault("iva_defecto", 21.0)
-    engine._learn_home(u)
-    store.save_user(u)
-    return _state_payload(u)
-
-
-@router.post("/dictate")
-async def dictate(
-    uid: str = Form(...),
-    text: str = Form(""),
-    button_id: str = Form(""),
-    button_title: str = Form(""),
-    file: UploadFile | None = File(None),
-):
-    u_id = _muid(uid)
-    u = store.get_user(u_id)
-    if u.get("state") == "NEW":
-        # Auto-inicializar con demo si entra directo a dictar sin onboarding
-        u.setdefault("negocio", {}).setdefault("nombre", "Mi negocio de pintura")
-        u["state"] = "IDLE"
-        u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
-        u.setdefault("iva_defecto", 21.0)
-        store.save_user(u)
-
-    if file is not None:
-        d = FILES / u_id
-        d.mkdir(parents=True, exist_ok=True)
-        ext = Path(file.filename or "").suffix.lower()[:6] or ".m4a"
-        path = d / f"in_{uuid.uuid4().hex[:8]}{ext}"
-        with path.open("wb") as fh:
-            shutil.copyfileobj(file.file, fh)
-        msg: dict[str, Any] = {"type": "audio", "path": str(path)}
-    elif button_id:
-        msg = {"type": "button", "id": button_id, "title": button_title}
-    else:
-        if not text.strip():
-            raise HTTPException(400, "Envía un audio o un texto")
-        msg = {"type": "text", "text": text.strip()}
-
-    raw_msgs = await run_in_threadpool(engine.handle, u_id, msg)
-    u_after = store.get_user(u_id)
-    formatted = _format_messages(u_id, raw_msgs)
-
-    transcript = None
-    for m in formatted:
-        if m.get("type") == "text" and m.get("text", "").startswith("🎙️ He entendido: «"):
-            t = m["text"]
-            transcript = t[len("🎙️ He entendido: «"):-1] if t.endswith("»") else t
-
-    return {
-        "transcript": transcript,
-        "messages": formatted,
-        "state": _state_payload(u_after),
-    }
-
-
-class DraftItemPatch(BaseModel):
-    concepto: str | None = None
-    cantidad: float | None = None
-    unidad: str | None = None
-    precio_unitario: float | None = None
-
-
-class DraftPatchPayload(BaseModel):
-    uid: str
-    tipo: str | None = None
-    cliente_nombre: str | None = None
-    cliente_direccion: str | None = None
-    cliente_nif: str | None = None
-    iva: float | None = None
-    notas: str | None = None
-    update_item_index: int | None = None
-    update_item: DraftItemPatch | None = None
-    delete_item_index: int | None = None
-    add_item: DraftItemPatch | None = None
-
-
-@router.patch("/draft")
-def patch_draft(payload: DraftPatchPayload):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    d = u.get("draft")
-    if not d:
-        raise HTTPException(404, "No hay borrador activo")
-
-    if payload.tipo in ("presupuesto", "factura"):
-        d["tipo"] = payload.tipo
-    cli = d.setdefault("cliente", {})
-    if payload.cliente_nombre is not None:
-        cli["nombre"] = payload.cliente_nombre.strip()
-    if payload.cliente_direccion is not None:
-        cli["direccion"] = payload.cliente_direccion.strip()
-    if payload.cliente_nif is not None:
-        cli["nif"] = payload.cliente_nif.strip().upper()
-    if payload.iva is not None:
-        d["iva"] = float(payload.iva)
-    if payload.notas is not None:
-        d["notas"] = payload.notas.strip()
-
-    partidas = d.setdefault("partidas", [])
-    if payload.update_item_index is not None and payload.update_item is not None:
-        idx = payload.update_item_index
-        if not (0 <= idx < len(partidas)):
-            raise HTTPException(400, "Índice de partida inválido")
-        it = partidas[idx]
-        if payload.update_item.concepto is not None:
-            it["concepto"] = payload.update_item.concepto.strip()
-        if payload.update_item.cantidad is not None:
-            it["cantidad"] = float(payload.update_item.cantidad)
-            it.pop("_falta_cantidad", None)
-        if payload.update_item.unidad is not None:
-            it["unidad"] = payload.update_item.unidad
-        if payload.update_item.precio_unitario is not None:
-            it["precio_unitario"] = float(payload.update_item.precio_unitario)
-            it["total"] = None
-            engine._learn_price(u, it, it["precio_unitario"])
-
-    if payload.delete_item_index is not None:
-        idx = payload.delete_item_index
-        if 0 <= idx < len(partidas):
-            partidas.pop(idx)
-
-    if payload.add_item is not None:
-        new_it: dict[str, Any] = {
-            "concepto": (payload.add_item.concepto or "Nuevo trabajo").strip(),
-            "cantidad": float(payload.add_item.cantidad or 1),
-            "unidad": payload.add_item.unidad or "m2",
-            "precio_unitario": float(payload.add_item.precio_unitario or 0),
-            "total": None,
-        }
-        partidas.append(new_it)
-        if new_it["precio_unitario"] > 0:
-            engine._learn_price(u, new_it, new_it["precio_unitario"])
-
-    u["draft"] = nlu.finalize(d, u.get("tarifas", {}), u.get("iva_defecto", 21.0))
-    if not engine._missing(u):
-        u["state"] = "DRAFT"
-        u.pop("ask", None)
-    store.save_user(u)
-    return _state_payload(u)
-
-
-class UidOnly(BaseModel):
-    uid: str
-
-
-@router.post("/draft/confirm")
-def confirm_draft(payload: UidOnly):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    if not u.get("draft"):
-        raise HTTPException(404, "No hay borrador activo")
-    u["state"] = "DRAFT"
-    store.save_user(u)
-    raw_msgs = engine.handle(u_id, {"type": "button", "id": "confirm", "title": "Confirmar"})
-    u_after = store.get_user(u_id)
-    docs = store.list_docs(u_id, 1)
-    return {
-        "messages": _format_messages(u_id, raw_msgs),
-        "doc": _serialize_doc(u_id, docs[0]) if docs else None,
-        "state": _state_payload(u_after),
-    }
-
-
-@router.post("/draft/cancel")
-def cancel_draft(payload: UidOnly):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    u.pop("draft", None)
-    u.pop("ask", None)
-    u.pop("ask_groups", None)
-    u["state"] = "IDLE"
-    store.save_user(u)
-    return _state_payload(u)
-
-
-@router.get("/docs")
-def list_documents(uid: str, tipo: str | None = None, q: str = ""):
-    u_id = _muid(uid)
-    docs = store.list_docs(u_id, 100, tipo if tipo in ("presupuesto", "factura") else None)
-    if q.strip():
-        needle = nlu.fold(q.strip())
-        docs = [
-            d for d in docs
-            if needle in nlu.fold(d.get("numero", ""))
-            or needle in nlu.fold((d.get("cliente") or {}).get("nombre", ""))
-            or needle in nlu.fold((d.get("cliente") or {}).get("direccion", ""))
-        ]
-    return {"docs": [_serialize_doc(u_id, d) for d in docs]}
-
-
-@router.get("/docs/{doc_id}/pdf")
-def get_doc_pdf(doc_id: int, uid: str):
-    from fastapi.responses import FileResponse
-
-    u_id = _muid(uid)
-    u = store.get_user(u_id)
-    doc = store.get_doc(u_id, doc_id)
-    if not doc:
-        raise HTTPException(404, "Documento no encontrado")
-    pdf = docs_gen.make_pdf(u, doc)
-    return FileResponse(pdf, filename=pdf.name, media_type="application/pdf")
-
-
-@router.get("/docs/{doc_id}/xlsx")
-def get_doc_xlsx(doc_id: int, uid: str):
-    from fastapi.responses import FileResponse
-
-    u_id = _muid(uid)
-    u = store.get_user(u_id)
-    doc = store.get_doc(u_id, doc_id)
-    if not doc:
-        raise HTTPException(404, "Documento no encontrado")
-    xlsx = docs_gen.make_xlsx(u, doc)
-    return FileResponse(
-        xlsx,
-        filename=xlsx.name,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
-
-@router.post("/docs/{doc_id}/to-invoice")
-def doc_to_invoice(doc_id: int, payload: UidOnly):
-    u_id = _muid(payload.uid)
-    raw_msgs = engine.handle(u_id, {"type": "button", "id": f"to_invoice:{doc_id}", "title": "Pasar a factura"})
-    u_after = store.get_user(u_id)
-    return {
-        "messages": _format_messages(u_id, raw_msgs),
-        "state": _state_payload(u_after),
-    }
-
-
-class PriceUpdatePayload(BaseModel):
-    uid: str
-    key: str | None = None
-    nombre: str
-    unidad: str = "m2"
-    precio: float
-
-
-@router.put("/prices")
-def upsert_price(payload: PriceUpdatePayload):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    key = payload.key or nlu.concept_key(payload.nombre)
-    if not key:
-        raise HTTPException(400, "Nombre de concepto inválido")
-    u.setdefault("tarifas", {})[key] = float(payload.precio)
-    u.setdefault("tarifas_nombres", {})[key] = {"n": payload.nombre.strip(), "u": payload.unidad}
-    store.save_user(u)
-    return {"prices": _serialize_prices(u)}
-
-
-class ProfileUpdatePayload(BaseModel):
-    uid: str
-    nombre: str | None = None
-    nif: str | None = None
-    direccion: str | None = None
-    telefono: str | None = None
-    email: str | None = None
-    iban: str | None = None
+    nombre: str | None = Field(None, max_length=120)
+    nif: str | None = Field(None, max_length=20)
+    direccion: str | None = Field(None, max_length=200)
+    telefono: str | None = Field(None, max_length=30)
+    email: str | None = Field(None, max_length=120)
+    iban: str | None = Field(None, max_length=50)
     doc_lang: str | None = None
-    iva_defecto: float | None = None
+    idioma_app: str | None = None
+    iva_defecto: float | None = Field(None, ge=0, le=21)
     modulos: bool | None = None
     provincias: list[str] | None = None
+    proxima_factura: int | None = Field(None, ge=1, le=99999)
 
 
 @router.put("/profile")
-def update_profile(payload: ProfileUpdatePayload):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    neg = u.setdefault("negocio", {})
-    for field in ("nombre", "nif", "direccion", "telefono", "email", "iban"):
-        val = getattr(payload, field)
-        if val is not None:
-            neg[field] = val.strip().upper() if field == "nif" else val.strip()
-    if payload.doc_lang in ("es", "ca"):
-        u["doc_lang"] = payload.doc_lang
-    if payload.iva_defecto is not None:
-        u["iva_defecto"] = float(payload.iva_defecto)
-    if payload.modulos is not None:
-        u["modulos"] = bool(payload.modulos)
-    if payload.provincias is not None:
-        u["provincias"] = [p for p in payload.provincias if p in lugares.PROVINCIAS]
-    engine._learn_home(u)
-    store.save_user(u)
-    return _state_payload(u)
+def perfil(p: Perfil, uid: str = Depends(usuario)):
+    """Alta (con el nombre basta) y cambios posteriores."""
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        neg = u.setdefault("negocio", {})
+        if p.demo:
+            neg.update(nombre="Pinturas y Decoración Paco", nif="12345678Z", direccion="C/ Real 10, 46800 Xàtiva (València)",
+                       telefono="600 000 000", email="pinturaspaco@ejemplo.es", iban="ES00 0000 0000 0000 0000 0000")
+        for k in ("doc_lang", "idioma_app"):
+            if getattr(p, k) in ("es", "ca"):
+                u[k] = getattr(p, k)
+        if p.nombre is not None and not p.nombre.strip():
+            raise _error(400, "nombre", engine._t(u, "Escribe tu nombre o el de tu negocio.", "Escriu el teu nom o el del teu negoci."))
+        for k in ("nombre", "nif", "direccion", "telefono", "email", "iban"):
+            v = getattr(p, k)
+            if v is not None:
+                neg[k] = re.sub(r"[\s.-]", "", v).upper() if k == "nif" else v.strip()
+        for k in ("iva_defecto", "modulos"):
+            if getattr(p, k) is not None:
+                u[k] = getattr(p, k)
+        if p.provincias is not None:
+            u["provincias"] = [x for x in p.provincias if x in lugares.PROVINCIAS]
+        if p.proxima_factura is not None:
+            sig = int(store.next_number(uid, "factura", p.proxima_factura - 1).rsplit("-", 1)[1])
+            if sig != p.proxima_factura:
+                raise _error(409, "numero", engine._t(
+                    u, f"Ya tienes facturas hasta la {sig - 1}. La siguiente tiene que ser la {sig} o mayor.",
+                    f"Ja tens factures fins a la {sig - 1}. La següent ha de ser la {sig} o major."))
+            u.setdefault("num_min", {})[f"F-{date.today().year}"] = p.proxima_factura - 1
+        if neg.get("nombre") and str(u.get("state", "NEW")).startswith(("NEW", "ONB_")):
+            u["state"] = "IDLE"
+        u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
+        u.setdefault("iva_defecto", 21.0)
+        engine._learn_home(u)
+        store.save_user(u)
+    return _estado(u)
+
+
+class Imagen(BaseModel):
+    image_base64: str
 
 
 @router.post("/logo")
-async def upload_logo(uid: str = Form(...), file: UploadFile = File(...)):
-    u_id = _muid(uid)
-    d = FILES / u_id
-    d.mkdir(parents=True, exist_ok=True)
-    ext = Path(file.filename or "").suffix.lower()[:6] or ".png"
-    path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
-    with path.open("wb") as fh:
-        shutil.copyfileobj(file.file, fh)
-    u = store.get_user(u_id)
-    u.setdefault("negocio", {})["logo"] = str(path)
-    store.save_user(u)
-    return _state_payload(u)
-
-
-class Base64AudioPayload(BaseModel):
-    uid: str
-    audio_base64: str
-    ext: str = ".m4a"
-
-
-@router.post("/dictate-audio")
-async def dictate_audio_b64(payload: Base64AudioPayload):
-    u_id = _muid(payload.uid)
-    u = store.get_user(u_id)
-    if u.get("state") == "NEW":
-        u.setdefault("negocio", {}).setdefault("nombre", "Mi negocio de pintura")
-        u["state"] = "IDLE"
-        u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
-        u.setdefault("iva_defecto", 21.0)
+def subir_logo(p: Imagen, uid: str = Depends(usuario)):
+    datos = _b64(p.image_base64, MAX_IMAGEN, "Logo")
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        try:
+            documentos.guardar_logo(u, datos)
+        except documentos.Error as e:
+            raise _falla(u, e, 400) from e
         store.save_user(u)
-
-    d = FILES / u_id
-    d.mkdir(parents=True, exist_ok=True)
-    ext = payload.ext if payload.ext.startswith(".") else f".{payload.ext}"
-    ext = ext.lower()[:6] or ".m4a"
-    path = d / f"in_{uuid.uuid4().hex[:8]}{ext}"
-    try:
-        raw = base64.b64decode(payload.audio_base64)
-    except Exception:
-        raise HTTPException(400, "Audio base64 inválido")
-    path.write_bytes(raw)
-
-    raw_msgs = await run_in_threadpool(engine.handle, u_id, {"type": "audio", "path": str(path)})
-    u_after = store.get_user(u_id)
-    formatted = _format_messages(u_id, raw_msgs)
-    transcript = None
-    for m in formatted:
-        if m.get("type") == "text" and m.get("text", "").startswith("🎙️ He entendido: «"):
-            t = m["text"]
-            transcript = t[len("🎙️ He entendido: «"):-1] if t.endswith("»") else t
-    return {
-        "transcript": transcript,
-        "messages": formatted,
-        "state": _state_payload(u_after),
-    }
+    return _estado(u)
 
 
-class Base64LogoPayload(BaseModel):
-    uid: str
-    image_base64: str
-    ext: str = ".png"
+@router.delete("/logo")
+def quitar_logo(uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        for k in ("logo", "logo_id"):
+            u.get("negocio", {}).pop(k, None)
+        store.save_user(u)
+    return _estado(u)
 
 
-MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MB
+class Restaurar(BaseModel):
+    """Copia que guarda el móvil, por si el servidor perdiera los datos."""
+    contadores: dict[str, int] = {}
+    precios: list[dict] = []
 
 
-@router.post("/logo-b64")
-def upload_logo_b64(payload: Base64LogoPayload):
-    u_id = _muid(payload.uid)
-    d = FILES / u_id
-    d.mkdir(parents=True, exist_ok=True)
-    ext = payload.ext if payload.ext.startswith(".") else f".{payload.ext}"
-    ext = ext.lower()[:6] or ".png"
-    try:
-        raw = base64.b64decode(payload.image_base64)
-    except Exception:
-        raise HTTPException(400, "Imagen base64 inválida")
-    if len(raw) > MAX_LOGO_BYTES:
-        raise HTTPException(413, "El logo supera el tamaño máximo permitido (2 MB)")
-    path = d / f"logo_{uuid.uuid4().hex[:8]}{ext}"
-    path.write_bytes(raw)
-    u = store.get_user(u_id)
-    u.setdefault("negocio", {})["logo"] = str(path)
-    store.save_user(u)
-    return _state_payload(u)
+@router.post("/restaurar")
+def restaurar(p: Restaurar, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        nm = u.setdefault("num_min", {})
+        for k, v in p.contadores.items():
+            if re.fullmatch(r"[PFR]-20\d{2}", k) and 0 < v < 100000:
+                nm[k] = max(nm.get(k, 0), v)
+        if not u.get("tarifas"):
+            for x in p.precios[:300]:
+                k, n, v = str(x.get("key") or "")[:120], str(x.get("nombre") or "")[:120], x.get("precio")
+                if k and n and isinstance(v, (int, float)) and v > 0:
+                    u.setdefault("tarifas", {})[k] = float(v)
+                    un = x.get("unidad") if x.get("unidad") in UNIDADES else "m2"
+                    u.setdefault("tarifas_nombres", {})[k] = {"n": n, "u": un}
+        store.save_user(u)
+    return _estado(u)
+
+
+# ---------------------------------------------------------------- dictar
+
+
+class Dictado(BaseModel):
+    texto: str = Field("", max_length=4000)
+    audio_base64: str = ""
+    ext: str = ".m4a"
+    boton: str = ""
+    nuevo: bool = False  # empezar un documento nuevo (aparca el que hubiera a medias)
+    req_id: str = Field("", max_length=64)  # lo repite el móvil si reintenta: no se apunta dos veces
+
+
+@router.post("/dictate")
+async def dictar(p: Dictado, uid: str = Depends(usuario)):
+    return await run_in_threadpool(_dictar, p, uid)
+
+
+def _dictar(p: Dictado, uid: str) -> dict:
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        if not u.get("negocio", {}).get("nombre"):
+            raise _error(409, "alta", "Falta el nombre del negocio.")
+        if p.req_id and p.req_id in u.get("hechos", []):
+            return {"transcript": None, "messages": [], "ok": True, "state": _estado(u)}
+        ruta = None
+        if p.audio_base64:
+            datos = _b64(p.audio_base64, MAX_AUDIO, "Audio")
+            d = FILES / uid
+            d.mkdir(parents=True, exist_ok=True)
+            ext = re.sub(r"[^a-z0-9]", "", p.ext.lower())[:5] or "m4a"
+            ruta = d / f"in_{uuid.uuid4().hex}.{ext}"
+            ruta.write_bytes(datos)
+            msg: dict[str, Any] = {"type": "audio", "path": str(ruta)}
+        elif p.boton:
+            msg = {"type": "button", "id": p.boton, "title": ""}
+        elif p.texto.strip():
+            msg = {"type": "text", "text": p.texto.strip()}
+        else:
+            raise _error(400, "vacio", "Envía un audio o un texto.")
+        try:
+            out = engine.handle(uid, {**msg, "nuevo": p.nuevo})
+        finally:
+            if ruta:
+                ruta.unlink(missing_ok=True)  # la voz no se guarda: solo sirve para sacar el texto
+        u = store.get_user(uid)
+        eco = next((m["text"] for m in out if m.get("text", "").startswith("🎙️ He entendido: «")), None)
+        oido = eco is not None or not p.audio_base64
+        if p.req_id and oido:
+            u["hechos"] = [*u.get("hechos", []), p.req_id][-30:]
+            store.save_user(u)
+        return {"transcript": eco[len("🎙️ He entendido: «"):-1] if eco else None, "messages": _mensajes(out), "ok": oido,
+                "state": _estado(u)}
+
+
+# ---------------------------------------------------------------- borrador
+
+
+class Linea(BaseModel):
+    concepto: str | None = Field(None, max_length=500)
+    cantidad: float | None = Field(None, gt=0, le=1_000_000)
+    unidad: str | None = None
+    precio_unitario: float | None = Field(None, ge=0, le=1_000_000)
+
+
+class Condicion(BaseModel):
+    tipo: str  # pct | eur | no
+    valor: float = Field(0, ge=0, le=1_000_000)
+
+
+class CambioBorrador(BaseModel):
+    tipo: str | None = None
+    cliente: dict[str, str] | None = None
+    iva: float | None = Field(None, ge=0, le=21)
+    notas: str | None = Field(None, max_length=2000)
+    fecha: str | None = None
+    descuento: Condicion | None = None
+    anticipo: Condicion | None = None
+    editar: int | None = None
+    linea: Linea | None = None
+    borrar: int | None = None
+    precios: dict[int, float] | None = None  # {índice: precio}: contesta de una vez a «¿a cuánto lo cobras?»
+    saltar: list[str] | None = None  # cliente.nif / cliente.direccion en facturas
+
+
+def _linea(u: dict, it: dict, x: Linea) -> None:
+    if x.concepto is not None and x.concepto.strip():
+        it["concepto"] = x.concepto.strip()
+        it["_clase"] = (nlu._match_partida(nlu.normalize(it["concepto"])) or {}).get("id")
+    if x.unidad in UNIDADES:
+        it["unidad"] = x.unidad
+    if x.cantidad is not None:
+        it["cantidad"] = x.cantidad
+        it.pop("_falta_cantidad", None)
+    if it.get("unidad") == "pa":
+        it["cantidad"] = 1.0
+        it.pop("_falta_cantidad", None)
+    if x.precio_unitario is not None:
+        it["precio_unitario"] = x.precio_unitario
+        it.pop("_precio_guardado", None)
+        if x.precio_unitario > 0 and it.get("unidad") != "pa":  # 0 € o un importe cerrado no son su tarifa
+            engine._learn_price(u, it, x.precio_unitario)
+    it["total"] = None
+
+
+def _sin_borrador() -> HTTPException:
+    return _error(404, "sin_borrador", "No hay ningún borrador abierto.")
+
+
+@router.patch("/draft")
+def cambiar_borrador(p: CambioBorrador, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        d = u.get("draft")
+        if not d:
+            raise _sin_borrador()
+        its = d.setdefault("partidas", [])
+        for i in [x for x in (p.editar, p.borrar, *(p.precios or {})) if x is not None]:
+            if not 0 <= i < len(its):
+                raise _error(409, "linea", "Ese trabajo ya no está en la lista.")
+        if p.tipo in ("presupuesto", "factura") and not d.get("_sustituye"):
+            d["tipo"] = p.tipo
+        if p.cliente is not None:
+            cli = d.setdefault("cliente", {})
+            antes = documentos._clave(cli.get("nombre"))
+            for k in ("nombre", "direccion", "nif", "telefono"):
+                if k in p.cliente:
+                    v = p.cliente[k].strip()[:200]
+                    cli[k] = (re.sub(r"[\s.-]", "", v).upper() if k == "nif" else v) or None
+            if documentos._clave(cli.get("nombre")) != antes:
+                d["_cliente_conocido"] = documentos.completar_cliente(u, cli)
+            d.pop("_dir_original", None)
+        if p.iva is not None:
+            d["iva"] = p.iva
+        if p.notas is not None:
+            d["notas"] = p.notas.strip() or None
+        if p.fecha is not None:
+            try:
+                d["fecha"] = date.fromisoformat(p.fecha).isoformat()
+            except ValueError as e:
+                raise _error(400, "fecha", "Esa fecha no es válida.") from e
+        for k in ("descuento", "anticipo"):
+            c: Condicion | None = getattr(p, k)
+            if c:
+                if c.tipo == "pct" and c.valor > 100:
+                    raise _error(400, k, "Un porcentaje no puede pasar de 100.")
+                d[k] = {"tipo": c.tipo, "valor": c.valor} if c.tipo in ("pct", "eur") and c.valor > 0 else None
+        if p.editar is not None and p.linea:
+            _linea(u, its[p.editar], p.linea)
+        elif p.linea:
+            if not (p.linea.concepto or "").strip():
+                raise _error(400, "linea", "Escribe qué trabajo es.")
+            it: dict[str, Any] = {"concepto": "", "cantidad": 1.0, "unidad": "ud", "precio_unitario": None, "total": None}
+            _linea(u, it, p.linea)
+            its.append(it)
+        for i, v in (p.precios or {}).items():
+            _linea(u, its[i], Linea(precio_unitario=v))
+        if p.borrar is not None:
+            its.pop(p.borrar)
+        if p.saltar:
+            d["_skip"] = sorted({*d.get("_skip", []), *(x for x in p.saltar if x in ("cliente.nif", "cliente.direccion"))})
+        engine._set_draft(u, d, d.get("tipo", "presupuesto"), keep=d)
+        store.save_user(u)
+    return _estado(u)
+
+
+@router.post("/draft/confirm")
+def confirmar(uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        if not u.get("draft"):
+            raise _sin_borrador()
+        falt = engine._missing(u)
+        if falt:
+            raise _error(409, "faltan_datos", engine._t(u, "Aún falta algún dato (está marcado en naranja).",
+                                                        "Encara falta alguna dada (està marcada en taronja)."), faltan=falt)
+        try:
+            d = documentos.emitir(u)
+        except documentos.Error as e:
+            raise _falla(u, e, 402 if e.codigo == "plan_caducado" else 409) from e
+        store.save_user(u)
+    return {"doc": _doc(uid, d), "state": _estado(u)}
+
+
+def _cambiar(uid: str, fn) -> dict:
+    """Lee el usuario, aplica fn y lo guarda, sin que otra petición suya se cruce."""
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        fn(u)
+        store.save_user(u)
+    return _estado(u)
+
+
+@router.post("/draft/cancel")
+def descartar(uid: str = Depends(usuario)):
+    def fn(u):
+        for k in ("draft", "ask", "ask_groups"):
+            u.pop(k, None)
+        u["state"] = "IDLE"
+    return _cambiar(uid, fn)
+
+
+@router.post("/draft/park")
+def aparcar(uid: str = Depends(usuario)):
+    return _cambiar(uid, documentos.aparcar)
+
+
+@router.post("/borradores/{bid}/abrir")
+def abrir_borrador(bid: str, uid: str = Depends(usuario)):
+    def fn(u):
+        if not documentos.abrir_borrador(u, bid):
+            raise _error(404, "sin_borrador", "Ese borrador ya no existe.")
+    return _cambiar(uid, fn)
+
+
+@router.delete("/borradores/{bid}")
+def borrar_borrador(bid: str, uid: str = Depends(usuario)):
+    return _cambiar(uid, lambda u: u.update(aparcados=[x for x in u.get("aparcados", []) if x["id"] != bid]))
+
+
+# ---------------------------------------------------------------- documentos
+
+
+def _get(uid: str, doc_id: int) -> dict:
+    d = store.get_doc(uid, doc_id)
+    if not d:
+        raise _error(404, "documento", "No encuentro ese documento.")
+    return d
+
+
+@router.get("/docs")
+def lista(uid: str = Depends(usuario), tipo: str | None = None, q: str = "", estado: str = "", todos: bool = False):
+    docs = store.list_docs(uid, TODOS, tipo if tipo in ("presupuesto", "factura") else None)
+    if not todos:
+        docs = [d for d in docs if documentos.visible(d)]
+    if estado:
+        docs = [d for d in docs if documentos.estado(d) in estado.split(",")]
+    n = nlu.fold(q.strip())
+    if n:
+        docs = [d for d in docs if n in nlu.fold(" ".join([
+            d.get("numero", ""), *(str(v) for v in (d.get("cliente") or {}).values() if v),
+            *(it.get("concepto") or "" for it in d.get("partidas", []))]))]
+    return {"docs": [_doc(uid, d) for d in docs[:300]]}
+
+
+@router.get("/docs/{doc_id}")
+def detalle(doc_id: int, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        d = _get(uid, doc_id)
+        if d.pop("aviso", None):  # ya ha visto que el cliente contestó
+            store.update_doc(uid, d)
+    return {"doc": _doc(uid, d)}
+
+
+class Estado(BaseModel):
+    estado: str
+
+
+@router.post("/docs/{doc_id}/estado")
+def cambiar_estado(doc_id: int, p: Estado, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u, d = store.get_user(uid), _get(uid, doc_id)
+        try:
+            d = documentos.cambiar_estado(uid, d, p.estado)
+        except documentos.Error as e:
+            raise _falla(u, e) from e
+    return {"doc": _doc(uid, d), "state": _estado(u)}
+
+
+class Anticipo(BaseModel):
+    cobrado: bool
+
+
+@router.post("/docs/{doc_id}/anticipo")
+def anticipo(doc_id: int, p: Anticipo, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u, d = store.get_user(uid), _get(uid, doc_id)
+        try:
+            d = documentos.cobrar_anticipo(uid, d, p.cobrado)
+        except documentos.Error as e:
+            raise _falla(u, e) from e
+    return {"doc": _doc(uid, d), "state": _estado(u)}
+
+
+@router.post("/docs/{doc_id}/recordado")
+def recordado(doc_id: int, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        d = _get(uid, doc_id)
+        d["recordado_en"] = time.time()
+        store.update_doc(uid, d)
+    return {"doc": _doc(uid, d), "state": _estado(store.get_user(uid))}
+
+
+class Abrir(BaseModel):
+    modo: str  # factura | corregir | duplicar
+    forzar: bool = False
+    motivo: str = Field("", max_length=200)
+
+
+@router.post("/docs/{doc_id}/abrir")
+def abrir_como(doc_id: int, p: Abrir, uid: str = Depends(usuario)):
+    """Prepara un borrador a partir de un documento (sin tocar el original). El que hubiera abierto se aparca."""
+    with store.user_lock(uid):
+        u, doc = store.get_user(uid), _get(uid, doc_id)
+        if p.modo not in ("factura", "corregir", "duplicar") or (p.modo == "factura" and doc["tipo"] != "presupuesto"):
+            raise _error(400, "modo", "Acción no válida.")
+        if p.modo == "corregir" and not documentos.activo(doc):
+            v = doc.get("sustituido_por")
+            raise _falla(u, documentos.Error("ya_corregido", f"Este ya se corrigió: ahora vale {v}.",
+                                             f"Este ja es va corregir: ara val {v}."))
+        ya = documentos.factura_de(uid, doc) if p.modo == "factura" and not p.forzar else None
+        if ya:
+            imp = nlu.money(ya["total"])
+            raise _falla(u, documentos.Error(
+                "ya_facturado", f"{doc['numero']} ya está facturado en {ya['numero']} ({imp}).",
+                f"{doc['numero']} ja està facturat en {ya['numero']} ({imp}).", factura_id=ya["id"]))
+        documentos.aparcar(u)
+        d = documentos.borrador_desde(doc, p.modo)
+        if p.motivo.strip():
+            d["_motivo"] = p.motivo.strip()
+        engine._set_draft(u, d, d["tipo"], keep=d)
+        store.save_user(u)
+    return _estado(u)
+
+
+@router.post("/docs/{doc_id}/fotos")
+def subir_foto(doc_id: int, p: Imagen, uid: str = Depends(usuario)):
+    datos = _b64(p.image_base64, MAX_IMAGEN, "Foto")
+    with store.user_lock(uid):
+        u, d = store.get_user(uid), _get(uid, doc_id)
+        if len(d.get("fotos", [])) >= MAX_FOTOS:
+            raise _falla(u, documentos.Error("fotos", f"Caben {MAX_FOTOS} fotos como mucho.",
+                                             f"Caben {MAX_FOTOS} fotos com a màxim."))
+        try:
+            jpg, mime = documentos.imagen(datos)
+        except documentos.Error as e:
+            raise _falla(u, e, 400) from e
+        d["fotos"] = [*d.get("fotos", []), store.save_fichero(uid, jpg, mime)]
+        store.update_doc(uid, d)
+    return {"doc": _doc(uid, d)}
+
+
+@router.delete("/docs/{doc_id}/fotos/{fid}")
+def quitar_foto(doc_id: int, fid: str, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        d = _get(uid, doc_id)
+        if fid in d.get("fotos", []):
+            d["fotos"] = [x for x in d["fotos"] if x != fid]
+            store.update_doc(uid, d)
+            if not any(fid in x.get("fotos", []) for x in store.list_docs(uid, TODOS)):  # la versión anterior puede compartirla
+                store.del_fichero(uid, fid)
+    return {"doc": _doc(uid, d)}
+
+
+# ---------------------------------------------------------------- ficheros firmados
+
+
+def _firma(request: Request, e: int = 0, s: str = "") -> None:
+    if not seguridad.firma_ok(request.url.path, e, s):
+        raise HTTPException(403, "Este enlace ha caducado. Vuelve a abrirlo desde la app.")
+
+
+@router.get("/docs/{doc_id}/pdf/{uid}", dependencies=[Depends(_firma)])
+def ver_pdf(doc_id: int, uid: str):
+    f = docs_gen.make_pdf(store.get_user(uid), _get(uid, doc_id))
+    return FileResponse(f, filename=f.name, media_type="application/pdf", content_disposition_type="inline")
+
+
+@router.get("/docs/{doc_id}/xlsx/{uid}", dependencies=[Depends(_firma)])
+def ver_xlsx(doc_id: int, uid: str):
+    f = docs_gen.make_xlsx(store.get_user(uid), _get(uid, doc_id))
+    return FileResponse(f, filename=f.name, media_type=XLSX)
+
+
+@router.get("/ficheros/{uid}/{fid}", dependencies=[Depends(_firma)])
+def ver_fichero(uid: str, fid: str):
+    f = store.get_fichero(uid, fid)
+    if not f:
+        raise HTTPException(404)
+    return Response(f[0], media_type=f[1], headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ---------------------------------------------------------------- precios, clientes y gestoría
+
+
+class Precio(BaseModel):
+    key: str | None = None
+    nombre: str = Field(min_length=1, max_length=120)
+    unidad: str = "m2"
+    precio: float = Field(gt=0, le=100_000)
+
+
+@router.put("/prices")
+def guardar_precio(p: Precio, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        nueva = nlu.concept_key(p.nombre)
+        if not nueva or p.unidad not in UNIDADES:
+            raise _error(400, "precio", "Escribe el nombre del trabajo.")
+        t, n = u.setdefault("tarifas", {}), u.setdefault("tarifas_nombres", {})
+        if p.key and p.key != nueva and p.key in t:  # le ha cambiado el nombre: el viejo no debe seguir proponiéndose
+            t.pop(p.key)
+            n.pop(p.key, None)
+        t[nueva], n[nueva] = p.precio, {"n": p.nombre.strip(), "u": p.unidad}
+        store.save_user(u)
+    return {"prices": _precios(u)}
+
+
+@router.delete("/prices")
+def borrar_precio(key: str, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u = store.get_user(uid)
+        t, n = u.get("tarifas", {}), u.get("tarifas_nombres", {})
+        nombre = n.get(key, {}).get("n")
+        # el mismo trabajo se guarda por nombre y por clase interna: se olvidan los dos
+        for k in [key, *[k for k, v in n.items() if nombre and v["n"] == nombre]]:
+            t.pop(k, None)
+            n.pop(k, None)
+        store.save_user(u)
+    return {"prices": _precios(u)}
+
+
+@router.get("/clientes")
+def lista_clientes(uid: str = Depends(usuario)):
+    return {"clientes": documentos.clientes(store.get_user(uid), store.list_docs(uid, TODOS))}
+
+
+@router.get("/clientes/docs")
+def docs_cliente(id: str, uid: str = Depends(usuario)):
+    return {"docs": [_doc(uid, d) for d in store.list_docs(uid, TODOS)
+                     if documentos._clave((d.get("cliente") or {}).get("nombre")) == id and documentos.visible(d)]}
+
+
+class Cliente(BaseModel):
+    id: str | None = None
+    nombre: str = Field(min_length=1, max_length=120)
+    direccion: str = Field("", max_length=200)
+    nif: str = Field("", max_length=20)
+    telefono: str = Field("", max_length=30)
+
+    def datos(self) -> dict:
+        return {"nombre": self.nombre.strip(), "direccion": self.direccion.strip() or None,
+                "telefono": self.telefono.strip() or None, "nif": re.sub(r"[\s.-]", "", self.nif).upper() or None}
+
+
+@router.put("/clientes")
+def guardar_cliente(p: Cliente, uid: str = Depends(usuario)):
+    with store.user_lock(uid):
+        u, k = store.get_user(uid), documentos._clave(p.nombre)
+        if not k:
+            raise _error(400, "cliente", "Escribe el nombre del cliente.")
+        cs = u.setdefault("clientes", {})
+        if p.id and p.id != k:
+            cs.pop(p.id, None)
+        cs[k] = p.datos()
+        store.save_user(u)
+    return {"clientes": documentos.clientes(u, store.list_docs(uid, TODOS))}
+
+
+@router.post("/clientes/presupuesto")
+def presupuesto_para(p: Cliente, uid: str = Depends(usuario)):
+    """Abre un borrador vacío para un cliente que ya tiene."""
+    def fn(u):
+        documentos.aparcar(u)
+        u["draft"] = nlu.finalize({"tipo": "presupuesto", "cliente": p.datos(), "partidas": []}, u.get("tarifas", {}),
+                                  u.get("iva_defecto", 21.0))
+        u["state"] = "DRAFT"
+    return _cambiar(uid, fn)
+
+
+@router.get("/resumen")
+def resumen(uid: str = Depends(usuario), anio: int = 0, trimestre: int = 0):
+    hoy = date.today()
+    anio, trimestre = anio or hoy.year, trimestre or (hoy.month - 1) // 3 + 1
+    if not (2000 < anio < 2100 and 1 <= trimestre <= 4):
+        raise _error(400, "fecha", "Trimestre no válido.")
+    res = documentos.resumen_trimestre(store.list_docs(uid, TODOS), anio, trimestre)
+    return {**res, "xlsx_url": seguridad.firmar(f"/api/mobile/resumen/{anio}/{trimestre}/{uid}")}
+
+
+@router.get("/resumen/{anio}/{trimestre}/{uid}", dependencies=[Depends(_firma)])
+def resumen_xlsx(anio: int, trimestre: int, uid: str):
+    res = documentos.resumen_trimestre(store.list_docs(uid, TODOS), anio, trimestre)
+    f = docs_gen.make_resumen_xlsx(store.get_user(uid), res)
+    return FileResponse(f, filename=f.name, media_type=XLSX)
+
+
+@router.post("/pago")
+def enlace_pago(uid: str = Depends(usuario)):
+    if config.PAYMENT_LINK:
+        return {"url": f"{config.PAYMENT_LINK}?client_reference_id={uid}"}
+    if not config.PAGO_SIMULADO:
+        raise _error(503, "pago", "El pago aún no está disponible.")
+    return {"url": seguridad.firmar(f"/pago/{uid}", 1)}

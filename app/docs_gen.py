@@ -2,8 +2,10 @@
 
 Diseño: «Tarjetas» (design/tokens.json, boceto 08). Idioma del documento: castellano o valenciano (user["doc_lang"]).
 """
+import io
 import json
 import re
+import unicodedata
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -12,7 +14,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .config import FILES, ROOT
-from . import nlu
+from . import nlu, store
 from .nlu import UNIT_LABEL, money, vocab
 
 TK = json.loads((ROOT / "design" / "tokens.json").read_text(encoding="utf-8"))
@@ -26,6 +28,8 @@ L = {
                firma="Firma y fecha del cliente", nif="NIF", tel="Tel.",
                val30="Presupuesto válido 30 días. Precios con materiales incluidos salvo indicación contraria.",
                pago="Forma de pago: transferencia a {iban}.", origen="Según presupuesto {n}.",
+               rect="Factura rectificativa", dto="Descuento", ant="Anticipo al aceptar", resto="Resto al terminar", pagado="Anticipo ya pagado", queda="Queda por pagar", fotos="Fotos",
+               rectifica="Rectifica por sustitución la factura {n} de {f}{m}. Importes sustituidos: base {b}, cuota de IVA {c}, total {t}.",
                iva10="IVA reducido del 10%: obra de renovación o reparación de vivienda (art. 91.Uno.2.10º Ley 37/1992)."),
     "ca": dict(presupuesto="Pressupost", factura="Factura", num="Núm.", fecha="Data", valido="Vàlid fins",
                cliente="Client", concepto="Concepte", cant="Quant.", ud="Ut.", precio="Preu", importe="Import",
@@ -33,6 +37,8 @@ L = {
                firma="Signatura i data del client", nif="NIF", tel="Tel.",
                val30="Pressupost vàlid 30 dies. Preus amb materials inclosos excepte indicació contrària.",
                pago="Forma de pagament: transferència a {iban}.", origen="Segons el pressupost {n}.",
+               rect="Factura rectificativa", dto="Descompte", ant="Bestreta en acceptar", resto="Resta en acabar", pagado="Bestreta ja pagada", queda="Queda per pagar", fotos="Fotos",
+               rectifica="Rectifica per substitució la factura {n} de {f}{m}. Imports substituïts: base {b}, quota d'IVA {c}, total {t}.",
                iva10="IVA reduït del 10%: obra de renovació o reparació d'habitatge (art. 91.U.2.10é Llei 37/1992)."),
 }
 UNIT_CA = {"ud": "ut."}
@@ -45,8 +51,21 @@ def _out(uid: str, name: str) -> Path:
 
 
 def filename(doc: dict, ext: str) -> str:
-    cli = (doc["cliente"].get("nombre") or "cliente").replace(" ", "_")
+    cli = unicodedata.normalize("NFKD", doc["cliente"].get("nombre") or "cliente").encode("ascii", "ignore").decode()
+    cli = re.sub(r"[^A-Za-z0-9]+", "_", cli).strip("_")[:40] or "cliente"  # "C/ Mayor", "Bar «Paco»"... no valen en un fichero
     return f"{doc['tipo'].capitalize()}_{doc['numero']}_{cli}.{ext}"
+
+
+def _emisor(user: dict, doc: dict) -> dict:
+    """Los datos del negocio tal y como eran al emitirlo (los documentos antiguos no los guardaban)."""
+    return doc.get("emisor") or user.get("negocio") or {}
+
+
+def _logo(user: dict, biz: dict):
+    f = store.get_fichero(user["id"], biz["logo_id"]) if biz.get("logo_id") else None
+    if f:
+        return io.BytesIO(f[0])
+    return biz["logo"] if biz.get("logo") and Path(biz["logo"]).exists() else None
 
 
 def _concepto(it: dict, lang: str) -> tuple[str, str]:
@@ -103,21 +122,22 @@ class _PDF(FPDF):
 
 
 def make_pdf(user: dict, doc: dict) -> Path:
-    biz, lang = user["negocio"], user.get("doc_lang", "es")
+    biz, lang = _emisor(user, doc), doc.get("idioma") or user.get("doc_lang", "es")
     t = L[lang]
     M, W, PAD = SP["page_margin"], 210 - 2 * SP["page_margin"], SP["card_pad"]
-    pdf = _PDF(f"{biz.get('nombre', '')} · {t['nif']} {biz.get('nif', '')}")
+    nif = f"{t['nif']} {biz['nif']}" if biz.get("nif") else ""
+    pdf = _PDF(" · ".join(x for x in (biz.get("nombre"), nif) if x))
     pdf.add_page()
 
     # 1 · Cabecera: logo + datos del profesional
-    lines = [x for x in (f"{t['nif']} {biz.get('nif', '')}", biz.get("direccion"),
+    lines = [x for x in (nif, biz.get("direccion"),
                          " · ".join(x for x in (biz.get("telefono"), biz.get("email")) if x)) if x]
     hh = max(TK["logo_mm"] + 2 * PAD, 2 * PAD + 6 + 4.3 * len(lines))
     pdf.card(M, M, W, hh)
     lx, ly, ls = M + PAD, M + (hh - TK["logo_mm"]) / 2, TK["logo_mm"]
-    logo = biz.get("logo")
+    logo = _logo(user, biz)
     try:
-        if not (logo and Path(logo).exists()):
+        if logo is None:
             raise FileNotFoundError
         pdf.image(logo, x=lx, y=ly, h=ls, keep_aspect_ratio=True, w=ls * 2.5)
     except Exception:
@@ -138,7 +158,7 @@ def make_pdf(user: dict, doc: dict) -> Path:
     y = M + hh + 9
     pdf.set_xy(M, y)
     pdf.font(S["title"], family="JX")
-    pdf.cell(0, 10, t[doc["tipo"]], new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 10, t["rect"] if doc.get("rectifica") else t[doc["tipo"]], new_x="LMARGIN", new_y="NEXT")
     hoy = date.fromisoformat(doc["fecha"])
     meta = [(f"{t['num']} ", "muted", ""), (doc["numero"], "primary", "B"),
             (f"     {t['fecha']}: {hoy.strftime('%d/%m/%Y')}", "muted", "")]
@@ -234,7 +254,7 @@ def make_pdf(user: dict, doc: dict) -> Path:
             pdf.cell(cw, 4, est)
         unit = UNIT_LABEL.get(it["unidad"], it["unidad"])
         unit = UNIT_CA.get(it["unidad"], unit) if lang == "ca" else unit
-        vals = [money(it["importe"])] if lump_sum_only else [
+        vals = [money(it["importe"])] if lump_sum_only else ["", "", "", money(it["importe"])] if it["unidad"] == "pa" else [
             f"{it['cantidad']:g}".replace(".", ","), unit, money(it["precio_unitario"]), money(it["importe"])
         ]
         x = M + cols[0][1]
@@ -249,7 +269,12 @@ def make_pdf(user: dict, doc: dict) -> Path:
     y += SP["gap"]
 
     # 5 · Totales
-    trs = [(t["base"], money(doc["base"])), (f"{t['iva']} {doc['iva']:g}%", money(doc["cuota_iva"]))]
+    trs = []
+    if doc.get("cuota_descuento"):
+        dto = doc["descuento"]
+        trs = [("Subtotal", money(doc["bruto"])),
+               (t["dto"] + (f" {dto['valor']:g}%".replace(".", ",") if dto["tipo"] == "pct" else ""), "-" + money(doc["cuota_descuento"]))]
+    trs += [(t["base"], money(doc["base"])), (f"{t['iva']} {doc['iva']:g}%", money(doc["cuota_iva"]))]
     if doc.get("retencion"):
         trs.append((f"{t['ret']} {doc['retencion']:g}%", "-" + money(doc["cuota_retencion"])))
     tw, th = 84, 2 * PAD - 2 + 6 * len(trs) + 11
@@ -277,6 +302,15 @@ def make_pdf(user: dict, doc: dict) -> Path:
 
     # 6 · Notas
     notas = [doc["notas"]] if doc.get("notas") else []
+    if doc["tipo"] == "presupuesto" and doc.get("importe_anticipo"):
+        notas.insert(0, f"{t['ant']}: {money(doc['importe_anticipo'])}. {t['resto']}: {money(doc['total'] - doc['importe_anticipo'])}.")
+    if doc["tipo"] == "factura" and doc.get("anticipo_cobrado"):
+        notas.insert(0, f"{t['pagado']}: {money(doc['anticipo_cobrado'])}. {t['queda']}: {money(max(0, doc['total'] - doc['anticipo_cobrado']))}.")
+    if doc.get("rectifica"):
+        r = doc["rectifica"]
+        notas.insert(0, t["rectifica"].format(n=r["numero"], f=date.fromisoformat(r["fecha"]).strftime("%d/%m/%Y"),
+                                              m=f" ({r['motivo']})" if r.get("motivo") else "", b=money(r["base"]),
+                                              c=money(r["cuota_iva"]), t=money(r["total"])))
     if doc["tipo"] == "presupuesto":
         notas.append(t["val30"])
     if biz.get("iban"):
@@ -305,22 +339,37 @@ def make_pdf(user: dict, doc: dict) -> Path:
         pdf.font(S["small"], color="muted")
         pdf.cell(84, 4, t["firma"])
 
+    # 8 · Fotos de la obra (anexo, 4 por página)
+    fotos = [f for f in (store.get_fichero(user["id"], x) for x in doc.get("fotos", [])) if f]
+    for n, (datos, _) in enumerate(fotos):
+        k = n % 4
+        if k == 0:
+            pdf.add_page()
+            pdf.set_xy(M, M)
+            pdf.font(S["title"] * 0.7, family="JX")
+            pdf.cell(0, 8, t["fotos"])
+        bw, bh = (W - SP["gap"]) / 2, 110
+        bx, by = M + (k % 2) * (bw + SP["gap"]), M + 14 + (k // 2) * (bh + SP["gap"])
+        pdf.card(bx, by, bw, bh)
+        pdf.image(io.BytesIO(datos), x=bx + 2, y=by + 2, w=bw - 4, h=bh - 4, keep_aspect_ratio=True)
+
     path = _out(user["id"], filename(doc, "pdf"))
     pdf.output(str(path))
     return path
 
 
 def make_xlsx(user: dict, doc: dict) -> Path:
-    t = L[user.get("doc_lang", "es")]
+    lang, biz = doc.get("idioma") or user.get("doc_lang", "es"), _emisor(user, doc)
+    t = L[lang]
     wb = Workbook()
     ws = wb.active
     ws.title = doc["numero"]
     primary = TK["color"]["primary"][1:]
     bold, head_fill = Font(bold=True), PatternFill("solid", fgColor=primary)
     thin = Side(style="thin", color="D0D7E2")
-    ws["A1"] = f"{t[doc['tipo']].upper()} {doc['numero']}"
+    ws["A1"] = f"{(t['rect'] if doc.get('rectifica') else t[doc['tipo']]).upper()} {doc['numero']}"
     ws["A1"].font = Font(bold=True, size=14, color=primary)
-    ws["A2"] = f"{user['negocio'].get('nombre', '')} · NIF {user['negocio'].get('nif', '')}"
+    ws["A2"] = biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else "")
     ws["A3"] = f"{t['cliente']}: {doc['cliente'].get('nombre') or ''}   {doc['cliente'].get('direccion') or ''}"
     ws["A4"] = f"{t['fecha']}: {date.fromisoformat(doc['fecha']).strftime('%d/%m/%Y')}"
     hdr = [t["concepto"], "", t["cant"], t["ud"], t["precio"], t["importe"]]
@@ -329,8 +378,10 @@ def make_xlsx(user: dict, doc: dict) -> Path:
         cell.font, cell.fill = Font(bold=True, color="FFFFFF"), head_fill
     r = 7
     for it in doc["partidas"]:
-        con, est = _concepto(it, user.get("doc_lang", "es"))
-        ws.cell(r, 1, con)
+        con, est = _concepto(it, lang)
+        c1 = ws.cell(r, 1, con)
+        if con[:1] in "=+-@":
+            c1.data_type = "s"  # texto, nunca una fórmula
         ws.cell(r, 2, est)
         ws.cell(r, 3, it["cantidad"])
         ws.cell(r, 4, UNIT_LABEL.get(it["unidad"], it["unidad"]))
@@ -341,6 +392,10 @@ def make_xlsx(user: dict, doc: dict) -> Path:
         r += 1
     last = r - 1
     r += 1
+    if doc.get("cuota_descuento"):
+        ws.cell(r, 5, t["dto"]).font = bold
+        ws.cell(r, 6, -doc["cuota_descuento"]).number_format = '#,##0.00 "€"'
+        last, r = r, r + 1
     totals = [(t["base"], f"=SUM(F7:F{last})"), (f"{t['iva']} {doc['iva']:g}%", f"=F{r}*{doc['iva'] / 100}")]
     if doc.get("retencion"):
         totals.append((f"{t['ret']} {doc['retencion']:g}%", f"=-F{r}*{doc['retencion'] / 100}"))
@@ -355,5 +410,42 @@ def make_xlsx(user: dict, doc: dict) -> Path:
         ws.column_dimensions[col].width = w
     ws.cell(6, 1).alignment = Alignment(horizontal="left")
     path = _out(user["id"], filename(doc, "xlsx"))
+    wb.save(path)
+    return path
+
+
+def make_resumen_xlsx(user: dict, res: dict) -> Path:
+    """Facturas emitidas de un trimestre, para mandárselas a la gestoría."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"{res['trimestre']}T {res['anio']}"
+    biz, primary = user.get("negocio") or {}, TK["color"]["primary"][1:]
+    ws["A1"] = f"Facturas emitidas · {res['trimestre']}T {res['anio']}"
+    ws["A1"].font = Font(bold=True, size=14, color=primary)
+    ws["A2"] = biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else "")
+    for col, h in enumerate(["Fecha", "Número", "Cliente", "NIF", "Base", "IVA %", "Cuota IVA", "Retención", "Total", "Notas"], 1):
+        cell = ws.cell(4, col, h)
+        cell.font, cell.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=primary)
+    r = 5
+    for f in res["facturas"]:
+        nota = f"Rectifica {f['rectifica']} (diferencia)" if f["rectifica"] else ""
+        for col, v in enumerate([date.fromisoformat(f["fecha"]), f["numero"], f["cliente"], f["nif"], f["base"], f["iva"],
+                                 f["cuota_iva"], f["retencion"], f["total"], nota], 1):
+            cell = ws.cell(r, col, v)
+            if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
+                cell.data_type = "s"
+            if col == 1:
+                cell.number_format = "DD/MM/YYYY"
+            elif col in (5, 7, 8, 9):
+                cell.number_format = '#,##0.00 "€"'
+        r += 1
+    ws.cell(r + 1, 4, "TOTAL").font = Font(bold=True)
+    for col in (5, 7, 8, 9):
+        letra = "ABCDEFGHI"[col - 1]
+        cell = ws.cell(r + 1, col, f"=SUM({letra}5:{letra}{max(r - 1, 5)})")
+        cell.font, cell.number_format = Font(bold=True), '#,##0.00 "€"'
+    for col, w in zip("ABCDEFGHIJ", (12, 16, 32, 13, 13, 8, 13, 13, 13, 32)):
+        ws.column_dimensions[col].width = w
+    path = _out(user["id"], f"Facturas_{res['anio']}_T{res['trimestre']}.xlsx")
     wb.save(path)
     return path

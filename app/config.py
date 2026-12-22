@@ -1,12 +1,12 @@
-﻿"""Configuración por variables de entorno (lee .env si existe, sin dependencias)."""
+"""Configuración por variables de entorno (lee .env si existe, sin dependencias)."""
 import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("DATA_DIR") or ROOT / "data")
 FILES = DATA / "files"
 for d in (DATA, FILES):
-    d.mkdir(exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
 
 _env = ROOT / ".env"
 if _env.exists():
@@ -23,6 +23,7 @@ def env(key: str, default: str = "") -> str:
 
 
 SECTOR = env("SECTOR", "pintura")
+DATABASE_URL = env("DATABASE_URL", "")  # vacío = SQLite local; postgresql://... = Postgres persistente
 
 # LLM local (Qwen vía Ollama / LM Studio / llama.cpp / vLLM: cualquier API compatible OpenAI)
 LLM_BASE_URL = env("LLM_BASE_URL", "http://localhost:11434/v1")
@@ -59,3 +60,6 @@ WA_TOKEN = env("WA_TOKEN")
 WA_PHONE_ID = env("WA_PHONE_ID")
 WA_VERIFY_TOKEN = env("WA_VERIFY_TOKEN", "presubot-verify")
 WA_API_VERSION = env("WA_API_VERSION", "v23.0")
+
+# Página de pago de prueba (marca el plan como pagado sin cobrar). En producción: off.
+PAGO_SIMULADO = env("PAGO_SIMULADO", "on") != "off"
