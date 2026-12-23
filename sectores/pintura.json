@@ -3,15 +3,17 @@
  "nombre_bot": "PresuBot Pintura",
  "whisper_prompt": "Presupuesto de pintura. Pintar paredes y techos con pintura plástica, quitar el gotelé, alisar, masilla, grietas, imprimación, esmalte, lacar puertas, radiadores, rodapiés, fachada, temple, humedades, salón, habitación, pasillo, cocina, baño. 40 metros a 6 euros el metro, a 7,50, 12 metros lineales a 15. IVA del 10 o del 21 por ciento.",
  "frases": {
+  "(?<=\\d )metros 2(?= (?:a|de|en) )|(?<=\\d )metros al cuadrado": "m2",
+  "as[ií],? seguro(?:s| es)? el metro": "a 6 euros el metro",
   "metros? cuadra(?:d)?os?|metros? cuadrados?|mts? cuadrados?|m²|m\\^2|mts2|mt2|metro2|metros2": "m2",
-  "metros? lineales?|mts? lineales?": "ml",
+  "metros? lineales?|mts? lineales?|(?<=\\d )mililitros?": "ml",
   "\\bpa(?:'|’)?\\s": "para ",
   "\\bpal\\b": "para el",
   "\\bna m[aá]s\\b": "nada más",
   "\\bsin iva\\b": "iva 0",
   "\\b(?:ponle|pon|mete|aplica)(?: el)? iva (?:del |al )?": "iva ",
   "\\biva (?:del |al |de )": "iva ",
-  "\\b(?:por|x) ciento\\b": "%",
+  "\\b(?:por|x) ciento\\b(?! (?:diez|once|doce|trece|catorce|quince|dieci\\w+|veint\\w+|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\\b)": "%",
   "\\beuros?\\b|\\beur\\b|€|\\bpavos\\b|\\blerele?s\\b": " euros"
  },
  "correcciones": {

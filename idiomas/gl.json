@@ -51,9 +51,9 @@
   "\\bchámase\\b": "se llama",
   "\\bpara a\\b": "para la",
   "\\bpara o\\b": "para el",
-  "\\bda\\b": "de la",
+  "(?<!\\bme )(?<!\\ble )(?<!\\bnos )(?<!\\bte )(?<!\\bse )\\bda\\b": "de la",
   "\\bdo\\b": "del",
-  "\\bdos\\b(?= (?:metros|teitos|salons|cuartos))": "de los",
+  "\\bdos\\b(?= (?:teitos|salons))": "de los",
   "\\be\\b": "y"
  },
  "palabras": {

@@ -129,7 +129,10 @@ def _dispatch(u: dict, msg: dict) -> list[dict]:
         quien = ((b or {}).get("draft", {}).get("cliente") or {}).get("nombre")
         aviso = [T(_t(u, f"📌 He guardado sin terminar el de {quien}. Empiezo uno nuevo.",
                       f"📌 He guardat sense acabar el de {quien}. Comence un de nou."))] if quien else []
-        return aviso + _idle(u, text, bid, f)
+        resto = _idle(u, text, bid, f)
+        if aviso and resto and resto[0].get("text", "").startswith("📌 "):  # la app enseña un solo aviso: van juntos
+            aviso[0]["text"] += " " + resto.pop(0)["text"][2:]
+        return aviso + resto
 
     if st == "ASK":
         return _answer(u, text, bid, f)
@@ -255,6 +258,19 @@ def _finish_onboarding(u, first):
 # ---------------------------------------------------------------- reposo: comandos o dictado
 
 
+def tipo_dictado(text: str) -> str:
+    """¿Pide una factura? "Factura para...", "...600 euros, y hazme la factura". "Presupuesto" dicho antes manda."""
+    f = nlu.normalize(text)
+    f = re.sub(r"[^\w\s]", " ", f)
+    f = re.sub(r"^\s*(?:fra|fact|fac)\b", "factura", f)
+    if re.search(r"\b(?:tengo que|quiero|hay que|voy a|necesito|puedes|toca|para) factur(?:ar|arle|arles|arli)\b|^(?:\s*\w+){0,6}?\s*\bfactur(?:ar|arle|arles|ame|ale|arli|em)\b", f) and "presupuesto" not in f or re.search(r"\b(?:le|les|li|te) factur(?:o|e|amos|em)\b", f) and "presupuesto" not in f:
+        return "factura"  # "quiero facturarle a Reformas Ibáñez..."
+    pide = re.search(r"^(?:\s*\w+){0,8}?\s*\bfactura\b|\b(?:ha[zcg]\w*|prepar\w*|es|sera|quier\w*|necesit\w*|fes\w*|fer\w*|vull|pasa\w*)(?: (?:me|la|una|le|li|a|en))*"
+                     r" factura\b", f)
+    antes = f[: pide.end()] if pide else ""
+    return "factura" if pide and not re.search(r"\bpresupuesto\b|\b(?:no|sin|ni) (?:\w+ ){0,2}factura$", antes) else "presupuesto"
+
+
 def _idle(u, text, bid, f):
     if bid == "new" or f in {"presupuesto", "nuevo presupuesto", "nuevo"} or _raw(text) in {"nou pressupost", "nou"}:
         return [T(f"🎙️ Cuéntamelo en un audio (o escríbelo): cliente, dirección y trabajos con medidas.\n\nEjemplo: {EJEMPLO}")]
@@ -299,7 +315,7 @@ def _idle(u, text, bid, f):
         return _set_price_by_name(u, m.group(1), float(m.group(2)))
 
     # "pásalo a factura" / "factura del P-2026-0003" / "necesito que me hagas una factura para..."
-    tipo = "factura" if re.match(r"^(?:\w+ ){0,8}(?:una |la )?factura\b", f) else "presupuesto"
+    tipo = tipo_dictado(text)
     d = nlu.interpret(text, _tarifas(u))
     if not d["partidas"] and re.search(r"\b(?:modificar|corregir|editar|cambiar|rectificar)\w*\b.*\bfactura\b", f):
         docs = [x for x in store.list_docs(u["id"], 20, "factura") if documentos.activo(x)]
@@ -320,7 +336,10 @@ def _idle(u, text, bid, f):
         return [B(_t(u, "No he pillado ningún trabajo 🤔. Cuéntamelo así:\n\n" + EJEMPLO,
                      "No he pillat cap treball 🤔. Conta-m'ho així:\n\n" + EJEMPLO_CA), MENU)]
     d["_cliente_conocido"] = documentos.completar_cliente(u, d["cliente"])
-    return _set_draft(u, d, tipo)
+    dudas = ", ".join(f"«{x}»" for x in d.pop("_dudas", None) or [])
+    aviso = [T(_t(u, f"📌 Repásalo antes de enviarlo. De lo que has dicho, no tengo claro esto: {dudas}.",
+                  f"📌 Repassa-ho abans d'enviar-ho. Del que has dit, no tinc clar açò: {dudas}."))] if dudas else []
+    return aviso + _set_draft(u, d, tipo)
 
 
 # ---------------------------------------------------------------- borrador, preguntas y confirmación
