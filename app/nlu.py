@@ -256,6 +256,14 @@ def _busca_condicion(t: str, kw: str) -> tuple[dict | None, int, int] | None:
             r"(?: (?:a cuenta|a compte|para empezar|per comencar|de senal|de senyal))?", t) or re.search(
             r"(?:\b(?:y|que|ya|ja) )*\b(?:me|m|nos|ens) (?:da|dan|de|den|paga|pagan|pague|paguen|dona|donen) (?:unos )?(\d+(?:\.\d+)?) euros (?:para|al|antes de|per|per a|en) (?:empezar|comenzar|comencar|el inicio|firmar)\b", t)):
         return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()
+    if kw == _ANT and (m := re.search(  # "me paga la mitad por delante", "me tiene que dar cuatrocientos antes de empezar", "que pague tres-cents a l'avançada"
+            rf"(?:\b(?:y|i|que|me|em|m|nos|ens|ya|ja|tiene|tienen|te|ha|de|dar|dar-?me|donar|pagar|pagarme|da|dan|paga|paguen|pague|pagan|deja|deje) )*\b(?:(?:la|el) (?P<m>mitad|meitat|mitat)|(\d+(?:\.\d+)?)(?: euros?)?) "
+            r"(?:por delante|per davant|a l ?avancada|antes de (?:empezar|comenzar|entrar)|abans de (?:comencar|entrar)|para reservar|per reservar)(?= |$)", t)):
+        if m.group("m") or float(m.group(2)) >= 20:
+            return {"tipo": "pct" if m.group("m") else "eur", "valor": 50.0 if m.group("m") else float(m.group(2))}, m.start(), m.end()
+    if kw == _ANT and (m := re.search(  # "Ya me dio ciento cincuenta.", "y ya me pagó doscientos": sin decir euros
+            r"(?:\b(?:y|i) )?\b(?:ya|ja) (?:me|m|em|nos|ens) (?:(?:ha|han|va|van) )?(?:dio|dieron|pago|pagaron|dado|pagado|dejo|dejado|pagat|donat|pagar|donar|deixat|deixar)(?: unos)? (\d+(?:\.\d+)?)(?: euros)?(?= [.,;\n]| y |$)", t)) and float(m.group(1)) >= 20:
+        return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()
     if kw == _ANT:  # "que em pague dos-cents per avançat", "me adelantó 500 euros"
         m = re.search(rf"{pre}\b(\d+(?:\.\d+)?) {kw}\b", t) or \
             re.search(r"(?:\b(?:y|que|me|ya|nos|te|le|ha|han|em|m) )*\b(?:adelant|anticip|avanc|avanz)(?:o|aron|ado|a|an|e|en|at|aren)\b(?: (?:ya|unos))* (\d+(?:\.\d+)?)(?: euros)?\b", t)
@@ -271,6 +279,10 @@ def _busca_condicion(t: str, kw: str) -> tuple[dict | None, int, int] | None:
         return {"tipo": "pct", "valor": float(m.group(1))}, m.start(), m.end()
     if kw == _DTO and (m := re.search(  # "le quitas 30 euros del total"
             r"(?:\b(?:y|que|me|te|le|li|les|al final) )*\b(?:quit|baj|baix|rebaj|rebaix|descuent|descompt|rest)\w*(?: (?:le|li|les|unos))* (\d+(?:\.\d+)?) euros (?:del?|al) (?:total|todo|precio|final|presupuesto)\b", t)):
+        return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()
+    if kw == _DTO and (m := re.search(  # "Quítale diez euros.", "Le descuentas cien euros."
+            r"(?:(?<=[.,;:\n] )|(?<=\by )|^)(?:(?:y|i|al final|luego|despues) )*(?:(?:le|li|les) (?:quitas|quites|descuentas|descuentes|rebajas|rebajes|restas|descomptes|baixes|bajas)|(?:quita|descuenta|rebaja|resta|baja|descompta|baixa|lleva)-? ?(?:le|li|les|selos?))"
+            r"(?: unos)? (\d+(?:\.\d+)?) euros(?= [.,;\n]|$)", t)):
         return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()
     return None
 

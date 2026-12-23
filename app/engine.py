@@ -268,6 +268,8 @@ def tipo_dictado(text: str) -> str:
     pide = re.search(r"^(?:\s*\w+){0,8}?\s*\bfactura\b|\b(?:ha[zcg]\w*|prepar\w*|es|sera|quier\w*|necesit\w*|fes\w*|fer\w*|vull|pasa\w*)(?: (?:me|la|una|le|li|a|en))*"
                      r" factura\b", f)
     antes = f[: pide.end()] if pide else ""
+    if re.search(r"\ben factura\s*$", f) and not re.search(r"\bpresupuesto\b", f):
+        return "factura"  # "ciento veinte euros por el arreglo, en factura"
     return "factura" if pide and not re.search(r"\bpresupuesto\b|\b(?:no|sin|ni) (?:\w+ ){0,2}factura$", antes) else "presupuesto"
 
 

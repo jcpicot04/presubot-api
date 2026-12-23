@@ -1049,6 +1049,13 @@ def _limpia(f: Frase):
     f.marca(rf"(?P<q>(?:\b(?:el|la|los|las|els|les|l) (?:(?!(?:y|no|euros|metros|a|por)\b)[a-z]+ ){{1,4}})?\bno (?:(?:se|lo|la|los|las|le|me|ho|hi|es) )+"
             rf"(?:toca|tocan|toco|tocamos|quiere|quieren|vol|volen|hace|hacen|hago|hacemos|fa|fem|entra|entran|incluye|cuenta|pinta|pintan|pinto)\b)"
             rf"(?! (?:que|falta|pintar|quitar|mas|nada|todo)\b)", "x")
+    # lo que regala no se cobra: "la puerta se la pinto por la cara", "y el techo gratis"
+    f.marca(rf"(?:(?<=[,.;¦§] )|^)(?:y |i |pero )?(?:(?!(?:y|i)\b)[a-z]+ ){{1,9}}(?:gratis|por la cara|per la cara|de balde|de regalo|sin cobrar(?:selo|sela|lo|la)?|sense cobrar|(?:se|ho|te) (?:lo|la|los|las|li)? ?regal\w+|(?:va|corre) de mi cuenta)(?= [,.;¦]|$)", "x",
+            lambda m, at, s: bool(re.match(r"(?:y |i |pero )?(?:de )?(?:el|la|los|las|els|les|l|un|una) ", m.group(0))))
+    # "de los radiadores me ha dicho que de momento nada"
+    f.marca(r"(?:(?<=[.;¦] )|^)(?:y |i |pero )?(?:de|del|los?|las?|els?|les) [^.,;¦§\d]*\b(?:de momento|por ahora|de moment|per ara) (?:nada|no|res)(?= [,.;¦]|$)", "x")
+    f.marca(r"(?:(?<=[.;¦] )|^)(?:cuarto|quinto|sexto|quart|cinque|sise)(?= , [a-z])", "x")  # "Cuarto, remates": va enumerando
+    f.marca(r"\b(?:van a ser|seran|vindran a ser|le salen|li ixen|li surten|le sumas|li sumes|sumale)\b", "f")
     for pat in _MULETILLAS:
         f.marca(pat, "f")
     f.marca(r"\b(?:tiene|tienen|es|son|hay) un \w+ (?:vacio|vacia|grande|pequeno|nuevo|viejo) y (?:lo|la) (?:quiere )?\w+(?= [.,;])", "x")
@@ -1200,6 +1207,9 @@ def _eventos(f: Frase) -> dict[int, Ev]:
     f.marca(rf"(?<=§ )(?:, )?(?:los|las|els|les) [2-4](?= [,.;¦§]| y | \d| [a-z]{2,}(?:ar|er|ir)\b|$)", "f",
             lambda m, at, s: (ult := max((e for e in evs.values() if e.t == "p" and e.i < at[m.start()]), key=lambda e: e.i, default=None)) is not None and
             setattr(ult, "fuerte", True) is None)  # "a 7 el metro los dos"
+    # "pintar, los cincuenta también, a cinco" (los mismos metros que acaba de decir)
+    f.marca(rf"(?:\b(?:y|i) )?\b(?:los|els|las|les) (?:mism[oa]s |mateix(?:os|es) )?{N}(?: (?:metros|tambien|tambe))*(?= , (?:a |por |per )|(?= §))", "e",
+            lambda m, at, s: any(e.t == "q" and e.v == float(m.group(1)) and e.i < at[m.start()] for e in evs.values()) and pon(m, at, "q", m.group(1), u="metros"))
     # precio cerrado
     todo = r"(?:todo(?: junto| incluido| ello)?|en total|total|precio(?: (?:cerrado|total|final))?|(?:trabajo|obra|faena) (?:complet[oa]|enter[oa])|importe(?: total)?|el conjunto)"
     f.marca(rf"(?:\b(?:y|el|la|un|lo|me) )*(?<!euros )(?<!euros en )\b{todo}(?: (?:son|es|de|por|serian|seria|a|en|,|:|unos|¦))* {_APROX}{N}(?: euros)?(?: en total| todo)?{_NO_PRECIO}",
@@ -1609,8 +1619,10 @@ class Agrupa:
         L.p, L.sep_precio, L.todos = v, sep is not None, e.fuerte
         # "el salón 30 metros y el pasillo 10, a 7": el precio del final vale para lo anterior que no lo tenía
         fam = {"m2": "m", "metros": "m", "ml": "m"}
-        for x in reversed(self.lin):
+        for n, x in reversed(list(enumerate(self.lin))):
             igual = self.clase_id(x) == self.clase_id(L)
+            if x.igual and not x.precio and not L.todos and n and self.lin[n - 1].precio:
+                break  # "el pasillo de la segunda, lo mismo. Comedor... a 7": lo mismo que lo de antes, no que lo de después
             if x.precio or x.q is None or fam.get(x.u, x.u) != fam.get(L.u, L.u) or \
                     not (L.todos or igual or L.sep_precio and L.u != "ud"):
                 break
@@ -1754,6 +1766,8 @@ class Agrupa:
             return como("t")  # "pintar baño, 90": un baño no tiene 90 metros
         if un == "ml" and nx and nx.t == "p" and nx.cada and e.v == int(e.v) and e.v <= 60:
             return como("q", "ud")  # "barandillas, nueve, a sesenta euros cada una"
+        if L.q is None and e.v >= 40 and re.search(r"\b(?:repaso|repas|repasar|repassar|arreglo|arreglar|remates?|retoques?|retocar|remats?)\b", s) and not (nx and nx.t == "p"):
+            return como("t")  # "repaso de la escalera, ciento diez; y la cocina, dieciocho metros a siete"
         sig_precio = bool(nx and nx.t == "p" and (nx.v < 100 or un == "ud"))
         if un != "ud" and e.v >= 20 and not any(x.t in ("q", "p", "c") for x in self.evs.values()) and any(x.t in "bmt" and x.v >= 100 or x.t in "mt" for x in self.evs.values()):
             return como("t")  # "el salón, que son doscientos ochenta; el techo del baño, noventa": está diciendo importes
