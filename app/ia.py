@@ -125,6 +125,10 @@ def _firma(p: dict) -> tuple:
     return q, "pa" if u == "ud" and q == 1 else u, pu
 
 
+def _faltan(ps: list[dict]) -> int:
+    return sum((_firma(p)[0] is None) + (_firma(p)[2] is None) for p in ps)
+
+
 def _cuenta(p: dict) -> str:
     """Una línea en pocas palabras, para el aviso."""
     from . import nlu
@@ -161,6 +165,11 @@ def combina(texto: str, r: dict, ia: dict) -> dict:
     out = dict(r)
     if a == b:
         out["_dudas"] = list(r.get("_dudas") or [])
+    elif a and _faltan(ia["partidas"]) > _faltan(r["partidas"]):
+        # "250, por pintarle el comedor": la IA pierde el precio y las reglas lo tienen. Nunca se borra algo ya entendido.
+        # Se avisa solo si la IA ha tomado ese importe por una medida
+        medidas = {q for q, u, pu in b if pu is None and u != "pa" and q is not None}
+        out["_dudas"] = list(dict.fromkeys([*(_cuenta(p) for p, s in zip(r["partidas"], a) if s[1] == "pa" and s[2] in medidas), *(r.get("_dudas") or [])]))[:3]
     else:
         out["partidas"], out["_motor"] = ia["partidas"], "ia"
         resto = list(a)
