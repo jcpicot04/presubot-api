@@ -553,6 +553,9 @@ def interpret(text: str, tarifas: dict, draft: dict | None = None) -> dict:
         except Exception as e:
             print("[nlu] LLM falló, uso reglas:", e)
     r = correct_rules(draft, text) if draft else parse_rules(text)
+    if not draft and config.IA_APOYO == "on":
+        from . import ia
+        r = ia.apoya(text, r)
     if use_llm and config.LLM_MODE == "fallback" and _needs_llm(r, draft):
         try:
             print("[nlu] reglas insuficientes -> LLM")

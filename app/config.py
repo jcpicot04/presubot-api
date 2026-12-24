@@ -46,8 +46,16 @@ STT_TIMEOUT = float(env("STT_TIMEOUT", "40"))
 CF_ACCOUNT_ID = env("CF_ACCOUNT_ID")
 CF_API_TOKEN = env("CF_API_TOKEN")  # token con permiso solo de Workers AI
 CF_STT_MODEL = env("CF_STT_MODEL", "@cf/openai/whisper-large-v3-turbo")
+# IA de apoyo para entender el dictado (app/ia.py). Envía a Cloudflare el TEXTO del dictado, con el nombre del cliente. off | on. En Render (RENDER=true) va encendida
+IA_APOYO = env("IA_APOYO", "on" if env("RENDER") else "off")
+IA_MODELO = env("IA_MODELO", "@cf/google/gemma-4-26b-a4b-it")
+IA_ESPERA = float(env("IA_ESPERA", "10"))  # segundos; si tarda más, valen las reglas
+IA_TOPE_DIA = float(env("IA_TOPE_DIA", "2500"))  # neuronas al día (~250 dictados): el resto de las 10.000 gratuitas es para la voz
 GROQ_API_KEY = env("GROQ_API_KEY")
 GROQ_STT_MODEL = env("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+
+# Quién responde de los datos y cómo escribirle; sale en /privacidad. Vacío = la app está en pruebas
+PRIVACIDAD_CONTACTO = env("PRIVACIDAD_CONTACTO")
 
 # Negocio
 PRICE_EUR_MONTH = env("PRICE_EUR_MONTH", "9,90")

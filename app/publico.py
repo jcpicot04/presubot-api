@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from fastapi import APIRouter, Form, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from . import docs_gen, documentos, nlu, seguridad, store
+from . import config, docs_gen, documentos, nlu, seguridad, store
 
 router = APIRouter(tags=["publico"])
 
@@ -121,6 +121,30 @@ def _pagina(token: str, d: dict, error: str = "") -> str:
 <p class="m">{t['valido'].format(f=cad)}</p></section><section><ul>{filas}</ul>{tot}</section>{accion}
 <section><a class="b s" style="margin:0" href="/p/{token}/pdf">{t['pdf']}</a>{llamar}</section></main>
 <script>fetch('/p/{token}/visto',{{method:'POST'}})</script></html>"""
+
+
+PRIVACIDAD = (  # si cambia un proveedor o lo que se le envía, cambiar aquí y PRIVACIDAD_FECHA
+    ("Qué guarda la app", "Los datos de tu negocio, los de tus clientes (nombre, dirección, NIF y teléfono, si los das), tus presupuestos y facturas, tus precios y las fotos "
+     "que añadas. Si un cliente acepta o contesta desde el enlace, también se guardan su nombre, la fecha y su comentario. Sirven solo para hacer y gestionar tus documentos. No se venden ni se usan para publicidad."),
+    ("Tu voz", "El audio que dictas se envía a Cloudflare para pasarlo a texto. En nuestro servidor se borra en cuanto se transcribe."),
+    ("Inteligencia artificial", "El texto de lo que dictas o escribes para un presupuesto o factura nuevos puede enviarse a una inteligencia artificial de Cloudflare (Workers AI) para entenderlo mejor. "
+     "Va el texto completo: incluye el nombre del cliente y cualquier otro dato que digas, como su dirección, NIF o teléfono. "
+     "Cloudflare declara que no entrena modelos con ese contenido y que no lo conserva cuando ya no hace falta para responder, salvo obligaciones legales. "
+     "La IA solo propone las líneas: revisa siempre el documento antes de enviarlo."),
+    ("Direcciones", "Para corregir el nombre de una calle se consulta CartoCiudad, del Instituto Geográfico Nacional. Solo se envían la calle y el pueblo, nunca el número, el piso ni el nombre del cliente."),
+    ("Dónde están los datos", "El servidor está en Render y la base de datos en Neon, los dos en Fráncfort (Alemania). Cloudflare no indica en qué país procesa cada petición, así que puede ser fuera de la Unión Europea."),
+    ("Tus derechos", "Puedes pedir ver, corregir, llevarte o borrar tus datos. También puedes reclamar ante la Agencia Española de Protección de Datos (aepd.es)."),
+)
+PRIVACIDAD_FECHA = "24/12/2026"
+
+
+@router.get("/privacidad", response_class=HTMLResponse)
+def privacidad():
+    quien = html.escape(config.PRIVACIDAD_CONTACTO) or "PresuBot está en pruebas. Para cualquier duda sobre tus datos, habla con la persona que te ha dado la app."
+    partes = "".join(f"<section><h2>{t}</h2><p>{x}</p></section>" for t, x in (*PRIVACIDAD, ("Responsable y contacto", quien)))
+    return f"""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Privacidad · PresuBot</title><style>{CSS}</style><main><section><h1>Privacidad en PresuBot</h1>
+<p class="m">Actualizado el {PRIVACIDAD_FECHA}</p></section>{partes}</main></html>"""
 
 
 @router.get("/p/{token}", response_class=HTMLResponse)

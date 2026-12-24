@@ -518,6 +518,25 @@ def _direccion(f: Frase) -> str | None:
 # ---------------------------------------------------------------- cliente
 
 
+_FIESTA = {"navidad", "navidades", "nadal", "nochebuena", "nochevieja", "fallas", "falles", "pascua", "pascuas", "pasqua", "pasques", "carnaval", "carnavales"}
+_CUANDO = {"antes", "despues", "vuelta", "abans", "despres", "tornada", "finales", "finals", "principios", "principis", "partir", "dia", "dias", "puente", "pont",
+           "vispera", "visperas", "vacaciones", "vacances", "fiestas", "festes"}
+
+
+def _es_fecha(f: Frase, j: int) -> bool:
+    """"Antes de Reyes", "después de San Juan", "lo quieren para Navidad": eso es cuándo, no el cliente."""
+    w, k = f.pal, j - 1
+    while w(k) in ("la", "el", "las", "los", "les", "els", "l"):
+        k -= 1
+    if w(k) in ("de", "del", "d") and w(k - 1) in _CUANDO or w(k) in ("pasado", "pasada", "pasadas", "pasados", "passat", "passada", "passades"):
+        return True
+    fiesta = w(j) in _FIESTA and not f.mayus(j + 1) or w(j) in ("semana", "setmana") and w(j + 1) == "santa"
+    if not fiesta or w(k) not in ("para", "per", "a", "por", "en", "desde", "hasta", "de", "des", "fins"):
+        return False
+    k -= w(k) == "a" and w(k - 1) == "per"
+    return w(k - 1) not in ("presupuesto", "pressupost", "factura")
+
+
 def _nombre(f: Frase, i: int, minus: bool) -> tuple[str | None, int, int]:
     """Nombre que empieza en i -> (nombre, principio, final). minus: se acepta en minúsculas (mensajes escritos)."""
     T, n, w = f.toks, len(f.toks), f.pal
@@ -534,7 +553,7 @@ def _nombre(f: Frase, i: int, minus: bool) -> tuple[str | None, int, int]:
         else:
             break
     t = w(j)
-    if not t or T[j].k != "w":
+    if not t or T[j].k != "w" or _es_fecha(f, j):
         return None, i, i
     org, cap, ini = t in _ORG, f.mayus(j), j
     if not org and (t in _PARTIC or _es_oficio(t) or t in _NO_NOMBRE or t in nlu._STOP_NAME or t in _VIA or t in nlu._MONTHS and not (cap and t in _nombres()[0] | _nombres()[1] and w(i - 1) not in ("de", "en", "")) or t in _contables() and not cap or
