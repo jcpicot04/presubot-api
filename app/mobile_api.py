@@ -13,7 +13,7 @@ import secrets
 import time
 import uuid
 from datetime import date
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -300,6 +300,8 @@ def perfil(p: Perfil, uid: str = Depends(usuario)):
         u.setdefault("plan", {"status": "trial", "hasta": time.time() + config.TRIAL_DAYS * 86400})
         u.setdefault("iva_defecto", 21.0)
         engine._learn_home(u)
+        if p.modulos is not None and u.get("draft"):
+            engine._set_draft(u, u["draft"], u["draft"].get("tipo", "presupuesto"), keep=u["draft"])
         store.save_user(u)
     return _estado(u)
 
@@ -436,7 +438,7 @@ class CambioBorrador(BaseModel):
     editar: int | None = None
     linea: Linea | None = None
     borrar: int | None = None
-    precios: dict[int, float] | None = None  # {índice: precio}: contesta de una vez a «¿a cuánto lo cobras?»
+    precios: dict[int, Annotated[float, Field(ge=0, le=1_000_000)]] | None = None  # {índice: precio}: contesta de una vez a «¿a cuánto lo cobras?»
     saltar: list[str] | None = None  # cliente.nif / cliente.direccion en facturas
 
 
@@ -661,10 +663,17 @@ def abrir_como(doc_id: int, p: Abrir, uid: str = Depends(usuario)):
         u, doc = store.get_user(uid), _get(uid, doc_id)
         if p.modo not in ("factura", "corregir", "duplicar") or (p.modo == "factura" and doc["tipo"] != "presupuesto"):
             raise _error(400, "modo", "Acción no válida.")
-        if p.modo == "corregir" and not documentos.activo(doc):
+        if p.modo in ("corregir", "factura") and not documentos.activo(doc):
             v = doc.get("sustituido_por")
             raise _falla(u, documentos.Error("ya_corregido", f"Este ya se corrigió: ahora vale {v}.",
                                              f"Este ja es va corregir: ara val {v}."))
+        if p.modo == "corregir" and doc["tipo"] == "presupuesto" and documentos.estado(doc) == "facturado":
+            fac = doc.get("factura")
+            raise _falla(u, documentos.Error(
+                "ya_facturado",
+                f"{doc['numero']} ya está facturado en {fac}. Corrige la factura o duplica el presupuesto.",
+                f"{doc['numero']} ja està facturat en {fac}. Corregix la factura o duplica el pressupost.",
+            ))
         ya = documentos.factura_de(uid, doc) if p.modo == "factura" and not p.forzar else None
         if ya:
             imp = nlu.money(ya["total"])
@@ -756,9 +765,15 @@ def guardar_precio(p: Precio, uid: str = Depends(usuario)):
             raise _error(400, "precio", "Escribe el nombre del trabajo.")
         t, n = u.setdefault("tarifas", {}), u.setdefault("tarifas_nombres", {})
         if p.key and p.key != nueva and p.key in t:  # le ha cambiado el nombre: el viejo no debe seguir proponiéndose
-            t.pop(p.key)
-            n.pop(p.key, None)
-        t[nueva], n[nueva] = p.precio, {"n": p.nombre.strip(), "u": p.unidad}
+            viejo_n = n.get(p.key, {}).get("n")
+            for k in [p.key, *[k for k, v in n.items() if viejo_n and v.get("n") == viejo_n]]:
+                t.pop(k, None)
+                n.pop(k, None)
+        etiqueta = {"n": p.nombre.strip(), "u": p.unidad}
+        t[nueva], n[nueva] = p.precio, etiqueta
+        cat = nlu._match_partida(nlu.normalize(p.nombre))
+        if cat and (cat["id"] in t or not p.key):
+            t[cat["id"]], n[cat["id"]] = p.precio, etiqueta
         store.save_user(u)
     return {"prices": _precios(u)}
 
@@ -784,8 +799,9 @@ def lista_clientes(uid: str = Depends(usuario)):
 
 @router.get("/clientes/docs")
 def docs_cliente(id: str, uid: str = Depends(usuario)):
+    u = store.get_user(uid)
     return {"docs": [_doc(uid, d) for d in store.list_docs(uid, TODOS)
-                     if documentos._clave((d.get("cliente") or {}).get("nombre")) == id and documentos.visible(d)]}
+                     if documentos.clave_cliente(u, (d.get("cliente") or {}).get("nombre")) == id and documentos.visible(d)]}
 
 
 class Cliente(BaseModel):
@@ -807,9 +823,19 @@ def guardar_cliente(p: Cliente, uid: str = Depends(usuario)):
         if not k:
             raise _error(400, "cliente", "Escribe el nombre del cliente.")
         cs = u.setdefault("clientes", {})
+        alias = list(cs.get(k, {}).get("alias", []))
         if p.id and p.id != k:
-            cs.pop(p.id, None)
-        cs[k] = p.datos()
+            viejo = cs.pop(p.id, None) or {}
+            for a in (p.id, *viejo.get("alias", ())):
+                if a and a != k and a not in alias:
+                    alias.append(a)
+        for otro_k, otro in cs.items():
+            if otro_k != k and k in otro.get("alias", ()):
+                otro["alias"] = [a for a in otro["alias"] if a != k]
+        datos = p.datos()
+        if alias:
+            datos["alias"] = alias
+        cs[k] = datos
         store.save_user(u)
     return {"clientes": documentos.clientes(u, store.list_docs(uid, TODOS))}
 

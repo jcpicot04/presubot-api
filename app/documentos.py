@@ -107,9 +107,24 @@ def _clave(nombre: str) -> str:
     return re.sub(r"\s+", " ", nlu.fold(nombre or "")).strip()
 
 
+def _alias_map(u: dict) -> dict[str, str]:
+    """Mapea claves antiguas (tras renombrar un cliente) a su clave actual."""
+    m: dict[str, str] = {}
+    for k, v in u.get("clientes", {}).items():
+        for a in v.get("alias", ()):
+            if a and a != k:
+                m[a] = k
+    return m
+
+
+def clave_cliente(u: dict, nombre: str) -> str:
+    k = _clave(nombre)
+    return _alias_map(u).get(k, k)
+
+
 def completar_cliente(u: dict, cli: dict) -> bool:
-    """Si ya es cliente suyo (mismo nombre), rellena lo que no ha dicho: dirección, NIF y teléfono."""
-    g = u.get("clientes", {}).get(_clave(cli.get("nombre")))
+    """Si ya es cliente suyo (mismo nombre o alias), rellena lo que no ha dicho: dirección, NIF y teléfono."""
+    g = u.get("clientes", {}).get(clave_cliente(u, cli.get("nombre")))
     puesto = False
     for k in ("direccion", "nif", "telefono"):
         if g and g.get(k) and not cli.get(k):
@@ -118,19 +133,25 @@ def completar_cliente(u: dict, cli: dict) -> bool:
 
 
 def recordar_cliente(u: dict, cli: dict) -> None:
-    k = _clave(cli.get("nombre"))
+    k = clave_cliente(u, cli.get("nombre"))
     if k:
         g = u.setdefault("clientes", {}).setdefault(k, {})
-        g.update({x: v for x, v in cli.items() if v and x in ("nombre", "direccion", "nif", "telefono")})
+        g.update({x: v for x, v in cli.items() if v and x in ("direccion", "nif", "telefono")})
+        if not g.get("nombre") and cli.get("nombre"):
+            g["nombre"] = cli["nombre"]
 
 
 def clientes(u: dict, docs: list[dict]) -> list[dict]:
-    out = {k: {**v, "id": k, "docs": 0, "total": 0.0, "por_cobrar": 0.0, "ultima": ""} for k, v in u.get("clientes", {}).items()}
+    alias = _alias_map(u)
+    out = {k: {**{x: v.get(x) for x in ("nombre", "direccion", "nif", "telefono")},
+               "id": k, "docs": 0, "total": 0.0, "por_cobrar": 0.0, "ultima": ""}
+           for k, v in u.get("clientes", {}).items()}
     for d in docs:
         cli = d.get("cliente") or {}
         k = _clave(cli.get("nombre"))
         if not k or not visible(d):
             continue
+        k = alias.get(k, k)
         c = out.setdefault(k, {"id": k, "nombre": cli["nombre"], "direccion": cli.get("direccion"), "nif": cli.get("nif"),
                                "telefono": cli.get("telefono"), "docs": 0, "total": 0.0, "por_cobrar": 0.0, "ultima": ""})
         c["docs"] += 1
@@ -162,6 +183,9 @@ def emitir(u: dict) -> dict:
     if viejo and not activo(viejo):
         raise Error("ya_corregido", f"{viejo['numero']} ya se corrigió antes. Abre la última versión.",
                     f"{viejo['numero']} ja es va corregir abans. Obri l'última versió.")
+    if viejo and viejo["tipo"] == "presupuesto" and estado(viejo) == "facturado":
+        raise Error("ya_facturado", f"{viejo['numero']} ya está facturado en {viejo.get('factura')}.",
+                    f"{viejo['numero']} ja està facturat en {viejo.get('factura')}.")
     if viejo and viejo["tipo"] == "presupuesto" == d["tipo"]:
         base = re.sub(r"-v\d+$", "", viejo["numero"])
         d["version"] = viejo.get("version", 1) + 1
@@ -181,6 +205,9 @@ def emitir(u: dict) -> dict:
         if viejo.get("anticipo_cobrado") and estado(viejo) != "cobrado":
             d["anticipo_cobrado"] = viejo["anticipo_cobrado"]
     pres = store.get_doc(u["id"], b["_origen_id"]) if d["tipo"] == "factura" and b.get("_origen_id") else None
+    if pres and not activo(pres):
+        raise Error("ya_corregido", f"{pres['numero']} ya se corrigió: abre {pres.get('sustituido_por')}.",
+                    f"{pres['numero']} ja es va corregir: obri {pres.get('sustituido_por')}.")
     if pres and pres.get("anticipo_cobrado") and not pres.get("factura"):  # si se factura dos veces, el anticipo se resta una
         d["ya_cobrado"] = d["anticipo_cobrado"] = pres["anticipo_cobrado"]
     prefijo = f"{store.PREFIJOS[serie]}-{date.today().year}"
@@ -255,7 +282,7 @@ def cambiar_estado(uid: str, doc: dict, nuevo: str, quien: str | None = None) ->
         doc["respondido_en"], doc["respondido_por"] = time.time(), quien
         doc["aviso"] = bool(quien)
     else:
-        for k in ("enviado_en", "respondido_en", "respondido_por", "cobrado_en", "aviso"):
+        for k in ("enviado_en", "visto_en", "recordado_en", "respondido_en", "respondido_por", "comentario", "cobrado_en", "aviso"):
             doc.pop(k, None)
     store.update_doc(uid, doc)
     return doc

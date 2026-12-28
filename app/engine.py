@@ -138,7 +138,15 @@ def _dispatch(u: dict, msg: dict) -> list[dict]:
         return _answer(u, text, bid, f)
     if st == "DRAFT":
         if re.fullmatch(r"(?:pasa(?:r|lo|la)?|convierte(?:lo|la)?|haz(?:lo|la)?|cambia(?:lo|la)?|que sea)(?: a| en)?(?: una)? factura", f):
+            if u["draft"].get("_sustituye"):
+                return [T(_t(u, "Estás corrigiendo un documento existente: no se puede cambiar el tipo.",
+                             "Estàs corregint un document existent: no es pot canviar el tipus."))]
             return _set_draft(u, u["draft"], "factura", keep=u["draft"])
+        if re.fullmatch(r"(?:pasa(?:r|lo|la)?|convierte(?:lo|la)?|haz(?:lo|la)?|cambia(?:lo|la)?|que sea)(?: a| en)?(?: un)? presupuesto", f):
+            if u["draft"].get("_sustituye"):
+                return [T(_t(u, "Estás corrigiendo una factura existente: no se puede pasar a presupuesto.",
+                             "Estàs corregint una factura existent: no es pot passar a pressupost."))]
+            return _set_draft(u, u["draft"], "presupuesto", keep=u["draft"])
         if bid == "confirm" or f in YES or _raw(text) in YES:
             return _generate(u)
         if bid == "edit":
@@ -326,8 +334,13 @@ def _idle(u, text, bid, f):
     if tipo == "factura" and not d["partidas"]:
         num = re.search(r"p-?\s?(\d{4})-?\s?(\d{1,4})", f)
         cands = [x for x in store.list_docs(u["id"], 50, "presupuesto") if documentos.activo(x)]
-        doc = next((x for x in cands if num and x["numero"].endswith(f"{num.group(1)}-{int(num.group(2)):04d}")), None) \
-            or (cands[0] if cands else None)
+        if num:
+            pref = f"P-{num.group(1)}-{int(num.group(2)):04d}"
+            doc = next((x for x in cands if x["numero"] == pref or x["numero"].startswith(pref + "-v")), None)
+            if not doc:
+                return [T(_t(u, f"No encuentro el presupuesto {pref}.", f"No trobe el pressupost {pref}."))]
+        else:
+            doc = cands[0] if cands else None
         return _to_invoice(u, doc) if doc else [T(_t(u, "No tengo ningún presupuesto tuyo para pasar a factura todavía.",
                                                      "Encara no tinc cap pressupost teu per a passar a factura."))]
     if not d["partidas"]:
@@ -364,6 +377,8 @@ def _tarifas(u):
 
 def _learn_price(u, it, val):
     """Guarda su precio con el nombre que él usa (y su clase interna si es un trabajo reconocido)."""
+    if not val or val <= 0:
+        return False
     keys = nlu.tarifa_keys(it)
     for k in keys:
         u.setdefault("tarifas", {})[k] = val
@@ -373,6 +388,8 @@ def _learn_price(u, it, val):
 
 def _set_price_by_name(u, said, val):
     """«pon el techo a 9»: cambia los precios guardados que encajan con lo que dice; si no hay, lo apunta nuevo."""
+    if val <= 0:
+        return [T(_t(u, "El precio tiene que ser mayor que 0.", "El preu ha de ser major que 0."))]
     key, p = nlu.concept_key(said), nlu._match_partida(said)
     names = u.setdefault("tarifas_nombres", {})
     words = set(key[2:].split())
@@ -383,7 +400,14 @@ def _set_price_by_name(u, said, val):
                  (nlu._match_partida(nlu.normalize(v["n"])) or {}).get("id") == p["id"]]
     if not hits:
         hits = [key]
-        names[key] = {"n": said[:1].upper() + said[1:], "u": p["unidad"] if p else "m2"}
+        nombre = said[:1].upper() + said[1:]
+        un = p["unidad"] if p else "m2"
+        names[key] = {"n": nombre, "u": un}
+        if p and p["id"] not in hits:
+            hits.append(p["id"])
+            names[p["id"]] = {"n": nombre, "u": un}
+    elif p and p["id"] not in hits:
+        hits.append(p["id"])
     for k in hits:
         u.setdefault("tarifas", {})[k] = val
     shown = names.get(hits[0], {"n": said, "u": p["unidad"] if p else "m2"})
@@ -395,9 +419,12 @@ def _set_draft(u, d, tipo, keep=None):
     for k in ("origen", "_skip", "fecha", "_origen_id", "_sustituye", "_motivo"):
         if keep and keep.get(k) and not d.get(k):
             d[k] = keep[k]
-    if u.get("modulos") and tipo == "factura" and re.match(r"^[A-W]", (d.get("cliente") or {}).get("nif") or "") \
-            and not re.match(r"^[XYZ]", d["cliente"]["nif"]):
+    nif_cli = ((d.get("cliente") or {}).get("nif") or "").upper()
+    # Retención 1 % módulos: solo facturas a empresas/entidades obligadas (excluye particulares, NIE y comunidades H...)
+    if u.get("modulos") and tipo == "factura" and re.match(r"^[A-GJNP-W]", nif_cli):
         d["retencion"] = 1
+    elif d.get("retencion") == 1 or tipo != "factura":
+        d["retencion"] = 0
     cli = d.get("cliente") or {}
     note = d.pop("_dir_original", None)
     if note and keep and cli.get("direccion") == (keep.get("cliente") or {}).get("direccion"):
@@ -567,6 +594,8 @@ def _answer(u, text, bid, f):
         if _learn_price(u, it, val):
             extra.append(T(_t(u, "👍 Me lo apunto como tu precio para la próxima vez.", "👍 M'ho apunte com el teu preu per a la pròxima vegada.")))
     else:
+        if val <= 0:
+            return [T(_t(u, "La cantidad tiene que ser mayor que 0 🙂", "La quantitat ha de ser major que 0 🙂"))]
         it["cantidad"] = val
         it.pop("_falta_cantidad", None)
     return extra + _set_draft(u, d, d["tipo"], keep=d)
@@ -623,6 +652,12 @@ def _generate(u):
 
 
 def _to_invoice(u, doc, forzar=False):
+    if doc["tipo"] != "presupuesto":
+        return [T(_t(u, "Eso ya es una factura.", "Això ja és una factura."))]
+    if not documentos.activo(doc):
+        v = doc.get("sustituido_por")
+        return [T(_t(u, f"Este presupuesto ya se corrigió: ahora vale {v}.",
+                     f"Este pressupost ja es va corregir: ara val {v}."))]
     ya = None if forzar else documentos.factura_de(u["id"], doc)
     if ya:
         return [B(_t(u, f"⚠️ {doc['numero']} ya está facturado en {ya['numero']} ({nlu.money(ya['total'])}). ¿Hago otra factura?",

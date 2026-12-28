@@ -590,6 +590,15 @@ def _nombre(f: Frase, i: int, minus: bool) -> tuple[str | None, int, int]:
     while len(words) > 1 and fold(words[-1]) in _PARTIC:
         words.pop()
         j -= 1
+    # "Comunidad de Propietarios Echegaray 17, ...": el portal forma parte del nombre, no es un importe
+    if fold(words[0]) in ("comunidad", "comunitat") and len(words) > 1 and j < n:
+        x = j + (1 if w(j) in _NUM_PORTAL else 0)
+        while x > j and w(x) in ("º", ".", "o"):
+            x += 1
+        if x < n and T[x].k == "n" and not T[x].u and T[x].v == int(T[x].v) and 1 <= T[x].v <= 500 \
+                and (x + 1 >= n or T[x + 1].k == "p" and w(x + 2) not in ("por", "per")):
+            words += [f.crudo(k) for k in range(j, x + 1)]
+            j = x + 1
     baja = _PARTIC | {"vecinos", "propietarios", "veins", "propietaris"} if cap else _PARTIC
     nom = " ".join(x if x[0].isupper() or k and fold(x) in baja else x[:1].upper() + x[1:] for k, x in enumerate(words))
     return nom, ini, j

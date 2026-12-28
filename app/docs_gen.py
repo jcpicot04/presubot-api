@@ -143,7 +143,9 @@ def make_pdf(user: dict, doc: dict) -> Path:
     except Exception:
         pdf.set_fill_color(*C["primary"])
         pdf.rect(lx, ly, ls, ls, style="F", round_corners=True, corner_radius=R["logo"])
-        ini = "".join(w[0] for w in (biz.get("nombre") or "P").split() if len(w) > 2 and w[0].isalpha()).upper()[:2]
+        nom = (biz.get("nombre") or "P").strip()
+        ini = "".join(w[0] for w in nom.split() if len(w) > 2 and w[0].isalpha()).upper()[:2] \
+            or "".join(c for c in nom if c.isalnum()).upper()[:2] or "P"
         pdf.font(13, color="on_primary", family="JX")
         pdf.set_xy(lx, ly)
         pdf.cell(ls, ls, ini, align="C")
@@ -358,6 +360,13 @@ def make_pdf(user: dict, doc: dict) -> Path:
     return path
 
 
+def _celda_texto(cell, val: str):
+    cell.value = val
+    if val[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        cell.data_type = "s"  # texto, nunca una fórmula
+    return cell
+
+
 def make_xlsx(user: dict, doc: dict) -> Path:
     lang, biz = doc.get("idioma") or user.get("doc_lang", "es"), _emisor(user, doc)
     t = L[lang]
@@ -369,8 +378,8 @@ def make_xlsx(user: dict, doc: dict) -> Path:
     thin = Side(style="thin", color="D0D7E2")
     ws["A1"] = f"{(t['rect'] if doc.get('rectifica') else t[doc['tipo']]).upper()} {doc['numero']}"
     ws["A1"].font = Font(bold=True, size=14, color=primary)
-    ws["A2"] = biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else "")
-    ws["A3"] = f"{t['cliente']}: {doc['cliente'].get('nombre') or ''}   {doc['cliente'].get('direccion') or ''}"
+    _celda_texto(ws["A2"], biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else ""))
+    _celda_texto(ws["A3"], f"{t['cliente']}: {doc['cliente'].get('nombre') or ''}   {doc['cliente'].get('direccion') or ''}")
     ws["A4"] = f"{t['fecha']}: {date.fromisoformat(doc['fecha']).strftime('%d/%m/%Y')}"
     hdr = [t["concepto"], "", t["cant"], t["ud"], t["precio"], t["importe"]]
     for col, h in enumerate(hdr, 1):
@@ -379,10 +388,8 @@ def make_xlsx(user: dict, doc: dict) -> Path:
     r = 7
     for it in doc["partidas"]:
         con, est = _concepto(it, lang)
-        c1 = ws.cell(r, 1, con)
-        if con[:1] in "=+-@":
-            c1.data_type = "s"  # texto, nunca una fórmula
-        ws.cell(r, 2, est)
+        _celda_texto(ws.cell(r, 1), con)
+        _celda_texto(ws.cell(r, 2), est)
         ws.cell(r, 3, it["cantidad"])
         ws.cell(r, 4, UNIT_LABEL.get(it["unidad"], it["unidad"]))
         ws.cell(r, 5, it["precio_unitario"]).number_format = '#,##0.00 "€"'
@@ -422,7 +429,7 @@ def make_resumen_xlsx(user: dict, res: dict) -> Path:
     biz, primary = user.get("negocio") or {}, TK["color"]["primary"][1:]
     ws["A1"] = f"Facturas emitidas · {res['trimestre']}T {res['anio']}"
     ws["A1"].font = Font(bold=True, size=14, color=primary)
-    ws["A2"] = biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else "")
+    _celda_texto(ws["A2"], biz.get("nombre", "") + (f" · NIF {biz['nif']}" if biz.get("nif") else ""))
     for col, h in enumerate(["Fecha", "Número", "Cliente", "NIF", "Base", "IVA %", "Cuota IVA", "Retención", "Total", "Notas"], 1):
         cell = ws.cell(4, col, h)
         cell.font, cell.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=primary)
@@ -431,9 +438,7 @@ def make_resumen_xlsx(user: dict, res: dict) -> Path:
         nota = f"Rectifica {f['rectifica']} (diferencia)" if f["rectifica"] else ""
         for col, v in enumerate([date.fromisoformat(f["fecha"]), f["numero"], f["cliente"], f["nif"], f["base"], f["iva"],
                                  f["cuota_iva"], f["retencion"], f["total"], nota], 1):
-            cell = ws.cell(r, col, v)
-            if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
-                cell.data_type = "s"
+            cell = _celda_texto(ws.cell(r, col), v) if isinstance(v, str) else ws.cell(r, col, v)
             if col == 1:
                 cell.number_format = "DD/MM/YYYY"
             elif col in (5, 7, 8, 9):
