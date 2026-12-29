@@ -488,11 +488,17 @@ def _direccion(f: Frase) -> str | None:
                     e = y + 2
                 else:
                     break
-        # el pueblo: ", en Teruel", " de Xàtiva", ", Alzira", ", 46800 Xàtiva (València)"
+        # el pueblo: ", en Teruel", " de Xàtiva", ", Alzira", ", 46800 Xàtiva (València)", ", código postal 46800, Xàtiva"
         y = e + (w(e) == ",")
+        if w(y) in ("codigo", "codi") and w(y + 1) == "postal":
+            y += 2
+        elif w(y) == "cp":
+            y += 1
         if re.fullmatch(r"\d{5}", w(y)):
             y += 1
             e = y
+            if w(y) == ",":
+                y += 1
         q = y + (w(y) in ("de", "en", "a", "d"))
         z = _pueblo(f, q)
         if z == q and f.mayus(q) and w(q) and not _es_oficio(T[q].n) and (q > y or w(q + 1) in (",", ".", "")) and \
@@ -664,10 +670,15 @@ def _cliente(f: Frase) -> str | None:
         z = i - (s[i - 1] == ",")
         if (s[i] in ("sl", "slu", "sa", "sll", "scp", "sccl") or s[i] == "s" and s[i + 1: i + 3] in ([".", "l"], [".", "a"])) and f.crudo(i)[:1].isupper() and f.mayus(z - 1):
             a = z - 1
-            while a > 0 and s[a - 1] and (f.mayus(a - 1) or s[a - 1] in ("y", "de", "e", "del", "la", "los", "las", "el") and (f.mayus(a - 2) or a > 2 and s[a - 2] == "de" and f.mayus(a - 3))) and s[a - 1] not in ("para", "factura", "presupuesto", "cliente", "a") and z - a < 6:
+            while a > 0 and s[a - 1] and (
+                f.mayus(a - 1)
+                or s[a - 1] in _ORG and (a == 1 or s[a - 2] in ("para", "a", "de", "cliente", "la", "el", ","))
+                or s[a - 1] in ("y", "de", "e", "del", "la", "los", "las", "el") and (f.mayus(a - 2) or a > 2 and s[a - 2] == "de" and f.mayus(a - 3))
+            ) and s[a - 1] not in ("para", "factura", "presupuesto", "cliente", "a") and z - a < 6:
                 a -= 1
             b = i + 1 if s[i] != "s" else i + 3 + (w(i + 3) == ".")
             nom = f.text[T[a].a: T[b - 1].b]
+            nom = nom[:1].upper() + nom[1:]
             f.usa(a - (a > 0 and s[a - 1] in ("para", "a", "de", "cliente")), b)
             return nom
     if n > 2 and f.mayus(0) and s[0] in claros | dudosos and re.match(r"[a-z]{3,}(?:ar|er|ir)$", s[1]) and _VERBO.match(s[1]):  # "Marcos pintar fachada 1500 euros"
@@ -799,9 +810,6 @@ def _iva(f: Frase) -> tuple[float | None, bool]:
     pre = r"(?:\b(?:y|con|mas|el|un|al|del|de|aplica\w*|lleva|ponle|pon|a) )*"
     tipo: list[float | None] = [None]
     f.marca(rf"{pre}\biva (?:incluido|inclos) no\b(?: , (?:aparte|a parte|a banda|mas iva))?", "x")
-    incl = f.marca(rf"{pre}\biva (?:ya )?(?:incluidos?|inclos|incluida|dentro)\b|"
-                   rf"\b(?:ya )?(?:incluido|incluyendo|inclos|incluyo) (?:ya )?(?:el )?iva\b", "x") > 0
-
     def rate(m, at, s):
         v = m.group(1)
         if v not in ("0", "4", "10", "21"):
@@ -812,6 +820,14 @@ def _iva(f: Frase) -> tuple[float | None, bool]:
             return True  # "1200 euros sin IVA" = más IVA, no una factura sin IVA
         tipo[0] = float(v)
         return True
+
+    # "550 euros IVA incluido al 10 %" / "990 euros con el 10 % de IVA incluido"
+    incl_r = (
+        f.marca(rf"{pre}\biva (?:ya )?(?:incluidos?|inclos|incluida|dentro) (?:al? |del? |el )*{N}(?: %)?", "x", rate)
+        + f.marca(rf"{pre}\b{N} (?:% )?(?:de |d )?(?:el )?iva (?:ya )?(?:incluidos?|inclos|incluida|dentro)\b", "x", rate)
+    ) > 0
+    incl = incl_r or f.marca(rf"{pre}\biva (?:ya )?(?:incluidos?|inclos|incluida|dentro)\b|"
+                             rf"\b(?:ya )?(?:incluido|incluyendo|inclos|incluyo) (?:ya )?(?:el )?iva\b", "x") > 0
 
     f.marca(rf"{pre}\biva (?:es |va |del? |al? |el )*{N}(?: %)?", "x", rate)
     f.marca(rf"{pre}\biva [,:] (?:(?:el|al|del) )?{N} %", "x", rate)  # "IVA, diez por ciento."
@@ -1148,8 +1164,9 @@ def _eventos(f: Frase) -> dict[int, Ev]:
     if re.search(r"\btiene \d+(?:\.\d+)? (?:metros|m2)\b", f.render()[0]):  # "salón a 8, tiene 28 metros; cocina 9, tiene 12"
         f.marca(rf"(?:\ba )?\b{N}(?: euros)? ,(?= (?:tiene|son|mide) {_NN}(?: metros| m2)? [.,;])", "e", lambda m, at, s: pon(m, at, "p", m.group(1)))
         f.marca(rf"(?<=§ )(?:tiene|son|mide) {N}(?: metros| m2)?(?= [.,;])", "e", lambda m, at, s: pon(m, at, "q", m.group(1), u="metros"))
-    f.marca(rf"\b({_NN}|un|una) (?:habitacion(?:es)?|dormitorios?|cuartos?|banos?|despachos?|aseos?|oficinas?|cocinas?|terrazas?|balcon(?:es)?|"
-            rf"pisos|plantas|paredes|pasillos?|grandes|pequen[ao]s|median[ao]s|individuales|dobles)(?: (?!de |d |a |por |que |y |con |son |sal)[a-z]+)?(?: ,)?(?: que)?(?: (?:son|es|seran|tienen|miden|hacen))? "
+    f.marca(rf"\b({_NN}|un|una) (?:habitacion(?:es|s)?|dormitorios?|cuartos?|banos?|banys?|despachos?|despatxos?|aseos?|lavabos?|oficinas?|oficines?|cocinas?|cuines?|terrazas?|terrasses?|balcon(?:es|s)?|"
+            rf"aulas?|aules?|salas?|sales?|locales?|locals?|naves?|naus?|consultas?|consultes?|cambres?|"
+            rf"pisos|plantas|plantes|paredes|parets|pasillos?|passadissos?|grandes|pequen[ao]s|median[ao]s|individuales|dobles)(?: (?!de |d |a |por |que |y |con |son |sal)[a-z]+)?(?: ,)?(?: que)?(?: (?:son|es|seran|tienen|miden|hacen))? "
             rf"(?P<q>(?:de |d )?{_APROX}(?P<n>{_NN})(?P<m> metros(?: cuadrados)?| m2| m)?(?: ,)?(?: (?:cada (?:una|uno)|cadascun\w*))?)"
             rf"(?! (?:por|x|euros|%)\b)(?= |$)", "e", salas, solapa=True)
     vals = {e.v for e in evs.values()}

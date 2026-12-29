@@ -211,7 +211,7 @@ _NIF_RX = re.compile(
 
 _PCT = r"(?:%|(?:por|per)\s*(?:ciento|cent|100)\b)"
 _DTO = r"(?:descuento|descompte|rebaja(?:le|r)?|rebaixa(?:li)?|desconto)"
-_ANT = (r"(?:anticipo|adelanto|avance|bestreta|paga y senal|paga i senyal|senal|senyal|por adelantado|per avanca[tr]|antitipo|"
+_ANT = (r"(?:anticipo|adelanto|avance|bestreta|vestreta|paga y senal|paga i senyal|senal|senyal|por adelantado|per avanca[tr]|antitipo|"
         r"a la firma|al empezar|al comenzar|al comencar|al aceptar|a cuenta|por adelantar|"
         r"de entrada|(?:me\s+|nos\s+)?adelant(?:e|en|a|an|ar)\b|adelantad[oa]s?|anticipad[oa]s?|avancad[oa]s?)")
 _VAL = rf"(\d+(?:\.\d+)?)\s*({_PCT}|euros?)"
@@ -264,8 +264,8 @@ def _busca_condicion(t: str, kw: str) -> tuple[dict | None, int, int] | None:
     if kw == _ANT and (m := re.search(  # "Ya me dio ciento cincuenta.", "y ya me pagó doscientos": sin decir euros
             r"(?:\b(?:y|i) )?\b(?:ya|ja) (?:me|m|em|nos|ens) (?:(?:ha|han|va|van) )?(?:dio|dieron|pago|pagaron|dado|pagado|dejo|dejado|pagat|donat|pagar|donar|deixat|deixar)(?: unos)? (\d+(?:\.\d+)?)(?: euros)?(?= [.,;\n]| y |$)", t)) and float(m.group(1)) >= 20:
         return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()
-    if kw == _ANT:  # "que em pague dos-cents per avançat", "me adelantó 500 euros"
-        m = re.search(rf"{pre}\b(\d+(?:\.\d+)?) {kw}\b", t) or \
+    if kw == _ANT:  # "que em pague dos-cents per avançat", "pide 200 de señal", "me adelantó 500 euros"
+        m = re.search(rf"{pre}\b(\d+(?:\.\d+)?)(?: (?:de|d))? {kw}\b", t) or \
             re.search(r"(?:\b(?:y|que|me|ya|nos|te|le|ha|han|em|m) )*\b(?:adelant|anticip|avanc|avanz)(?:o|aron|ado|a|an|e|en|at|aren)\b(?: (?:ya|unos))* (\d+(?:\.\d+)?)(?: euros)?\b", t)
         if m and float(m.group(1)) >= 20:
             return {"tipo": "eur", "valor": float(m.group(1))}, m.start(), m.end()

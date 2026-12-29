@@ -276,8 +276,8 @@ def tipo_dictado(text: str) -> str:
     pide = re.search(r"^(?:\s*\w+){0,8}?\s*\bfactura\b|\b(?:ha[zcg]\w*|prepar\w*|es|sera|quier\w*|necesit\w*|fes\w*|fer\w*|vull|pasa\w*)(?: (?:me|la|una|le|li|a|en))*"
                      r" factura\b", f)
     antes = f[: pide.end()] if pide else ""
-    if re.search(r"\ben factura\s*$", f) and not re.search(r"\bpresupuesto\b", f):
-        return "factura"  # "ciento veinte euros por el arreglo, en factura"
+    if re.search(r"\ben factura(?:\s+(?:con|sin|mas|iva)\b.*|\s*$)", f) and not re.search(r"\bpresupuesto\b", f):
+        return "factura"  # "ciento veinte euros por el arreglo, en factura" / "... en factura, IVA del 10"
     return "factura" if pide and not re.search(r"\bpresupuesto\b|\b(?:no|sin|ni) (?:\w+ ){0,2}factura$", antes) else "presupuesto"
 
 
@@ -569,6 +569,8 @@ def _answer(u, text, bid, f):
         elif k != "direccion" and (nlu._match_partida(nt) or re.search(r"\d+\s*(m2|ml|metros|euros)|^(quita|iva|cambia|pon)\b", nt)):
             # no responde a la pregunta: es una corrección del borrador
             return _set_draft(u, nlu.interpret(text, _tarifas(u), draft=d), d["tipo"], keep=d)
+        elif k == "direccion" and re.search(r"\b(?:nif|cif|dni|nie)\b", nt) and (nif_val := _extract_nif(text)):
+            d["cliente"]["nif"] = nif_val
         elif k == "nif":
             nif_val = _extract_nif(text)
             if not nif_val:
