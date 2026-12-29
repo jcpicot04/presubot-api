@@ -211,7 +211,7 @@ _NIF_RX = re.compile(
 
 _PCT = r"(?:%|(?:por|per)\s*(?:ciento|cent|100)\b)"
 _DTO = r"(?:descuento|descompte|rebaja(?:le|r)?|rebaixa(?:li)?|desconto)"
-_ANT = (r"(?:anticipo|adelanto|avance|bestreta|vestreta|paga y senal|paga i senyal|senal|senyal|por adelantado|per avanca[tr]|antitipo|"
+_ANT = (r"(?:anticipo|adelanto|avance|[bv][ae]streta|paga y senal|paga i senyal|senal|senyal|por adelantado|per avanca[tr]|antitipo|"
         r"a la firma|al empezar|al comenzar|al comencar|al aceptar|a cuenta|por adelantar|"
         r"de entrada|(?:me\s+|nos\s+)?adelant(?:e|en|a|an|ar)\b|adelantad[oa]s?|anticipad[oa]s?|avancad[oa]s?)")
 _VAL = rf"(\d+(?:\.\d+)?)\s*({_PCT}|euros?)"

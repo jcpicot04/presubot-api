@@ -206,7 +206,7 @@ _PRON = {"lo", "la", "los", "las", "le", "les", "se", "me", "te", "li", "ho", "h
 _PARTIC = {"de", "del", "la", "el", "los", "las", "y", "d", "l", "els", "les", "da", "do"}
 # cosas que se cuentan (además de puertas, ventanas, radiadores... del sector)
 _CONTABLES = set("""marcs marc marco marcos armario armarios mueble muebles cajon cajones estante estantes estanteria estanterias mesa mesas silla sillas
-columna columnas tirador tiradores marco marcos buzon buzones farola farolas taquilla taquillas banco bancos mampara mamparas
+columna columnas pilar pilares pilars viga vigas biga bigues tirador tiradores marco marcos buzon buzones farola farolas taquilla taquillas banco bancos mampara mamparas
 bote botes cubo cubos rollo rollos lata latas saco sacos plaza plazas foco focos enchufe enchufes tapa tapas hoja hojas
 caja cajas cuadro cuadros letrero letreros toldo toldos lampara lamparas panel paneles pano panos punto puntos
 manilla manillas picaporte picaportes bisagra bisagras cerradura cerraduras interruptor interruptores rejilla rejillas
@@ -222,7 +222,7 @@ _ORG = set("""comunidad comunitat bar restaurante restaurant hotel hostal pensio
 associacio clinica reformas construcciones construccions peluqueria panaderia tienda inmobiliaria grupo familia ayuntamiento
 ajuntament gimnasio academia escuela residencia cafeteria empresa promociones obras servicios instalaciones muebles edificio
 metalurgica metalurgicas asesoria gestoria bodega bodegas floristeria libreria estanco optica consultoria bufete notaria cerrajeria papeleria drogueria joyeria zapateria
-lavanderia pasteleria fundacion laboratorio laboratorios almacenes consulta forn cofradia finca transportes cooperativa parroquia iglesia club centro supermercado carniceria ferreteria autoescuela camping apartamentos""".split())
+lavanderia pasteleria fundacion laboratorio laboratorios almacenes consulta forn cofradia finca transportes cooperativa parroquia iglesia club centro supermercado carniceria ferreteria autoescuela camping apartamentos urbanizacion urbanitzacio chalet xalet residencial""".split())
 _TITULO = {"senor", "senora", "sr", "sra", "don", "dona", "d", "senyor", "senyora", "srta", "sres", "senores"}
 _PARIENTE = set("""vecino vecina vei veina primo prima cunado cunada cunat hermano hermana amigo amiga amic suegro suegra sogre sogra
 jefe jefa tio tia madre padre mare pare hijo hija abuelo abuela sobrino sobrina companero companera avia avi tieta oncle cosina cosi germa germana meua meva meu cunyat cunyada nuera yerno nora gendre cuñao cunao cliente clienta chica chico
@@ -304,7 +304,7 @@ def _mayusculas(text: str) -> str:
                     break
         elif t in _ORG and prev in ("para", "per", "a", "al", "de", "del", "factura", "el", "la", "els") and pega(i) and \
                 (not _corriente(w(i + 1)) and w(i + 1) not in _PARTIC and not w(i + 1)[0].isdigit() or w(i + 1) in ("la", "el", "los", "las", "casa") and
-                 w(i + 2) and not _corriente(w(i + 2))) and not (t in ("casa", "obra", "edificio", "finca") and prev in ("el", "la")):
+                 w(i + 2) and not _corriente(w(i + 2))) and not (t in ("casa", "obra", "edificio", "finca", "chalet", "xalet") and prev in ("el", "la", "del")):
             sube.add(i)
             for j in range(i + 1, min(i + 4, n)):
                 if not pega(j - 1) or _corriente(w(j)) and w(j) not in ("la", "el", "los", "las", "casa") or w(j)[0].isdigit():
@@ -486,6 +486,8 @@ def _direccion(f: Frase) -> str | None:
                 elif y > e and T[y].k == "n" and T[y].v == int(T[y].v) and T[y].v < 100 and (w(y + 1) in ("ª", "º") or re.fullmatch(r"[a-h]", w(y + 1))
                                                                                               and w(y + 2) in ("", ",", ".")):
                     e = y + 2
+                elif y == e and portal(y) and "-" in f.text[T[e - 1].b: T[y].a]:
+                    e = y + 1  # portal compuesto con guión: "carrer 9-3", "calle Mayor 12-14"
                 else:
                     break
         # el pueblo: ", en Teruel", " de Xàtiva", ", Alzira", ", 46800 Xàtiva (València)", ", código postal 46800, Xàtiva"
@@ -521,6 +523,28 @@ def _direccion(f: Frase) -> str | None:
             if re.search(rf"\s{p}\s", raw):
                 d = re.sub(rf"(?<=\s){p.capitalize()}(?=\s)", p, d)
         return re.sub(r"\bD(?=['’])", "d", d)
+    # Código postal suelto sin calle previa: "Código postal 46005, Valencia."
+    for i in range(n):
+        if T[i].u:
+            continue
+        k = i + 2 if w(i) in ("codigo", "codi") and w(i + 1) == "postal" else (i + 1 if w(i) == "cp" else 0)
+        if not k or not re.fullmatch(r"\d{4,5}", w(k)):
+            continue
+        e = k + 1
+        y = e + (w(e) == ",")
+        q = y + (w(y) in ("de", "en", "a", "d"))
+        z = _pueblo(f, q)
+        if z == q and f.mayus(q) and w(q) and not _es_oficio(T[q].n) and (q > y or w(q + 1) in (",", ".", "")) and \
+                lugares._lookup(f.crudo(q), None, set(), fuzzy=True):
+            z = q + 1
+        if z > q:
+            e = z + (3 if w(z) == "(" and w(z + 2) == ")" else 0)
+        raw = f.text[T[i].a: T[e - 1].b].strip(" ,.")
+        ini = i
+        while w(ini - 1) in ("el", "con", "en", "de", "y", ","):
+            ini -= 1
+        f.usa(ini, e)
+        return raw
     return None
 
 
@@ -577,9 +601,9 @@ def _nombre(f: Frase, i: int, minus: bool) -> tuple[str | None, int, int]:
         t = w(j)
         if f.mayus(j) and not (not org and t in ("en", "con", "por", "y", "es", "son", "hay", "per", "amb", "a", "que", "para")) and not (not org and t not in ap and fold(f.crudo(j)) not in ap and (t in nlu._NAME_BREAK or _es_oficio(t) or t in _TAREAS or t in _NO_NOMBRE or t in ("gracias", "gracies"))):
             words.append(f.crudo(j))
-        elif t in _PARTIC | {"vecinos", "propietarios", "veins", "propietaris", "nuestra", "san"}:
+        elif t in _PARTIC | {"vecinos", "propietarios", "veins", "propietaris", "nuestra", "san"} or org and t == "al":
             k = j
-            while w(k) in _PARTIC and not f.mayus(k):
+            while (w(k) in _PARTIC or org and w(k) == "al") and not f.mayus(k):
                 k += 1
             grupo = w(k) in ("vecinos", "propietarios", "veins", "propietaris")
             if not (w(k) and T[k].k == "w" and (
@@ -676,7 +700,10 @@ def _cliente(f: Frase) -> str | None:
             while a > 0 and s[a - 1] and (
                 f.mayus(a - 1)
                 or s[a - 1] in _ORG and (a == 1 or s[a - 2] in ("para", "a", "de", "cliente", "la", "el", ","))
-                or s[a - 1] in ("y", "de", "e", "del", "la", "los", "las", "el") and (f.mayus(a - 2) or a > 2 and s[a - 2] == "de" and f.mayus(a - 3))
+                or s[a - 1] in ("y", "de", "e", "del", "la", "los", "las", "el") and (
+                    f.mayus(a - 2) or a > 1 and s[a - 2] in _ORG or a > 2 and s[a - 2] == "de" and f.mayus(a - 3)
+                )
+                or a > 1 and s[a - 2] in _ORG and (a == 2 or s[a - 3] in ("para", "a", "de", "cliente", "la", "el", ",")) and not _es_oficio(s[a - 1])
             ) and s[a - 1] not in ("para", "factura", "presupuesto", "cliente", "a") and z - a < 6:
                 a -= 1
             b = i + 1 if s[i] != "s" else i + 3 + (w(i + 3) == ".")
@@ -1059,7 +1086,7 @@ def _niega(f: Frase):
         s, at = f.render()
         for m in re.finditer(rf"[^,.;:¦{_NL}]+", s):
             c = m.group(0)
-            neg = re.search(rf"\b(?:no|ni|tampoco)\b(?= {_NEGV}\b)|\bno ?$", c)
+            neg = re.search(rf"\b(?:no|ni|tampoco)\b(?= {_NEGV}\b)|\b(?:no|tampoco|tampoc) ?$", c)
             if not neg or re.search(r"\bno inclu", c):
                 continue
             pre, cola = c[: neg.start()], c[neg.start():]
@@ -1090,6 +1117,7 @@ def _pausas(f: Frase):
 
 
 def _limpia(f: Frase):
+    f.marca(r"\bhace (?:unos |unas |un par de |mas de )?\d+ (?:anos?|anys?|meses?|mesos?|semanas?|setmanes?|dias?|dies?)(?: que(?: (?!euros|metros|m2\b)[^\s.,;:¦§]+){0,8})?(?= [.,;:]|$)", "x")
     f.marca(rf"(?:(?<=[.;¦] )|^)[^.;¦§{_NL}\d]*?\basi que\b", "x")  # "hay que trabajar de noche, así que la mano de obra son..."
     f.marca(r"\b[a-z]{2,}(?:ar|er|ir)(?P<q> (?:tambien|tambe))\b", "f")
     # "la fachada no se toca y pintar la entrada...": se acaba ahí, lo que sigue es otra cosa (aunque no haya puntuación)
@@ -1934,7 +1962,7 @@ def _sin_comentarios(T: list[Tok], trozos: list[list[int]]) -> list[list[int]]:
             if len(t) > 2 and pal[0] == "que" and pal[1] in ("son", "es", "tiene", "tienen") and T[t[2]].k == "n":
                 out.append(t[2:])  # "la escalera, que son cinco plantas"
                 continue
-            if otros and pal[0] in ("cuando", "quan", "si", "mientras", "hasta", "aunque") or otros and (any(x in _CUENTO for x in pal) or pal[0] in ("que", "porque", "perque", "ya") or set(pal) <= _ORG | _PARTIC | {"al"}) and len(trozos) > 1:
+            if otros and pal[0] in ("cuando", "quan", "si", "mientras", "hasta", "aunque") or otros and (any(x in _CUENTO for x in pal) or pal[0] in ("que", "porque", "perque", "ya") or set(pal) <= (_ORG - {"chalet", "xalet"}) | _PARTIC | {"al"}) and len(trozos) > 1:
                 continue
             out.append(t)
             continue

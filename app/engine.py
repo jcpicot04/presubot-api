@@ -574,7 +574,7 @@ def _answer(u, text, bid, f):
         elif k != "direccion" and (nlu._match_partida(nt) or re.search(r"\d+\s*(m2|ml|metros|euros)|^(quita|iva|cambia|pon)\b", nt)):
             # no responde a la pregunta: es una corrección del borrador
             return _set_draft(u, nlu.interpret(text, _tarifas(u), draft=d), d["tipo"], keep=d)
-        elif k == "direccion" and re.search(r"\b(?:nif|cif|dni|nie)\b", nt) and (nif_val := _extract_nif(text)):
+        elif k == "direccion" and re.search(r"\b(?:nif|cif|dni|nie|cfs?)(?:es|s)?[a-z]?\b", nt) and (nif_val := _extract_nif(text)):
             d["cliente"]["nif"] = nif_val
         elif k == "nif":
             nif_val = _extract_nif(text)
