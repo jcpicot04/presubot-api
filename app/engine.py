@@ -134,9 +134,7 @@ def _dispatch(u: dict, msg: dict) -> list[dict]:
             aviso[0]["text"] += " " + resto.pop(0)["text"][2:]
         return aviso + resto
 
-    if st == "ASK":
-        return _answer(u, text, bid, f)
-    if st == "DRAFT":
+    if st in ("ASK", "DRAFT") and not bid:
         if re.fullmatch(r"(?:pasa(?:r|lo|la)?|convierte(?:lo|la)?|haz(?:lo|la)?|cambia(?:lo|la)?|que sea)(?: a| en)?(?: una)? factura", f):
             if u["draft"].get("_sustituye"):
                 return [T(_t(u, "Estás corrigiendo un documento existente: no se puede cambiar el tipo.",
@@ -147,6 +145,9 @@ def _dispatch(u: dict, msg: dict) -> list[dict]:
                 return [T(_t(u, "Estás corrigiendo una factura existente: no se puede pasar a presupuesto.",
                              "Estàs corregint una factura existent: no es pot passar a pressupost."))]
             return _set_draft(u, u["draft"], "presupuesto", keep=u["draft"])
+    if st == "ASK":
+        return _answer(u, text, bid, f)
+    if st == "DRAFT":
         if bid == "confirm" or f in YES or _raw(text) in YES:
             return _generate(u)
         if bid == "edit":
@@ -202,7 +203,11 @@ def _busca_nif(text: str) -> str | None:
     # Colapsar espacios/guiones entre dígitos consecutivos (Whisper suele dictar "H 96 173 265")
     glued = re.sub(r"(?<=\d)[\s.-]+(?=\d)", "", text or "")
     m2 = _NIF_FIND.search(glued)
-    return re.sub(r"[\s.-]", "", m2.group(1)).upper() if m2 else None
+    if m2:
+        return re.sub(r"[\s.-]", "", m2.group(1)).upper()
+    # Whisper a veces pega "CIF es B 98765432" como "CFSB 98765432" o "CIFB 98765432"
+    m3 = re.search(r"\b(?:cif|nif|cf|cfs)(?:es|s)?([ABCDEFGHJNPQRSUVWXYZ])[\s.-]*(\d{7}[0-9A-J])\b", glued, re.I)
+    return (m3.group(1) + m3.group(2)).upper() if m3 else None
 
 
 def _onboarding(u, st, text, bid, f):

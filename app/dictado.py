@@ -490,11 +490,14 @@ def _direccion(f: Frase) -> str | None:
                     break
         # el pueblo: ", en Teruel", " de Xàtiva", ", Alzira", ", 46800 Xàtiva (València)", ", código postal 46800, Xàtiva"
         y = e + (w(e) == ",")
+        cp_kw = False
         if w(y) in ("codigo", "codi") and w(y + 1) == "postal":
             y += 2
+            cp_kw = True
         elif w(y) == "cp":
             y += 1
-        if re.fullmatch(r"\d{5}", w(y)):
+            cp_kw = True
+        if re.fullmatch(r"\d{4,5}" if cp_kw else r"\d{5}", w(y)):
             y += 1
             e = y
             if w(y) == ",":
@@ -910,7 +913,7 @@ _MULETILLAS = [
     r"\b(?:tambien )?(?:farem|haremos|hacemos|fem|hare|fare)(?= (?:el|la|los|las|l|els|les) )",
     r"\bentre (?:todas|todos|totes|tots)\b|\b(?:todo|toda|tot) junto?\b(?= (?:a )?\d)|\b(?:a |por )?(?:un )?tanto (?:alzado|alcat)\b|\b(?:y |i )?(?:por|per) ultim[oa]?\b|\b(?:lo|el) que (?:quiere|quieren|vol|volen) (?:¦ )?(?:es|son)(?: que)?\b",
     r"\b(?:la semana|el mes|el lunes|el martes|el miercoles|el jueves|el viernes|el sabado|el domingo|el fin de semana) pasad[oa]\b|\b(?:la semana|el mes) que viene\b|\bfactura(?:r|rle|rles|rli|me|le|mos)\b",
-    r"\b(?:porque|ya que|perque) (?:es|son|esta|estan|lleva|quita|llevan|quitan|hay|tiene|me|se|no|ya|yo|te)\b(?:(?! (?:euros|metros|m2)\b) [^\s.,;:¦§]+){0,8}(?= [.,;:]|$)",
+    r"\b(?:porque|ya que|perque) (?:es|son|esta|estan|lleva|quita|llevan|quitan|hay|tiene|me|se|no|ya|yo|te)\b(?:(?! (?:euros|metros|m2)\b| (?:y|i) (?:\d|el|la|los|las|un|una)\b) [^\s.,;:¦§]+){0,8}(?= [.,;:]| (?:y|i) (?:\d|el|la|los|las|un|una)\b|$)",
     r"\bcomo (?:es|son|esta|estan|lleva|hay|tiene)\b(?:(?! (?:euros|metros|m2|dejo|cobro)\b) [^\s.,;:¦§\d]+){0,6}(?= ,)",
     r"\b(?:el (?:tema|asunto|caso|problema|trabajo)|lo que pasa|lo que hay) es(?: que)?\b|\bya que voy\b|\bque me lio\b|\b(?:yo )?(?:le |les )?(?:he echado|eche|hago) (?:las )?cuentas(?: y)?\b",
     r"\b(?:quiere |queria )?saber (?:por )?(?:cuanto|que|quant) (?:(?:le|les|me|li|se) )?(?:cuesta|costaria|vale|valdria|sale|saldria|cobro|cobraria|costa|val)\b(?: a)?",
